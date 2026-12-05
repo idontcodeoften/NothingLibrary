@@ -18,6 +18,8 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
+local TextService = game:GetService("TextService")
+local GuiService = game:GetService("GuiService")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -778,7 +780,7 @@ end
 -- Window
 --------------------------------------------------------------------------------
 
-local WIN_W, WIN_H, SIDEBAR, TOP = 700, 460, 64, 58
+local WIN_W, WIN_H, SIDEBAR, SIDEBAR_OPEN, TOP = 760, 500, 72, 210, 64
 
 local WindowClass = {}
 WindowClass.__index = WindowClass
@@ -922,46 +924,116 @@ function Dotframe:CreateWindow(settings)
 	local mainScale = create("UIScale", { Parent = main })
 	self._main, self._mainScale = main, mainScale
 
-	-- Sidebar
-	local sidebar = create("Frame", { Name = "Sidebar", Size = UDim2.new(0, SIDEBAR, 1, 0), BackgroundTransparency = 1, Parent = main })
-	themed(create("Frame", { Size = UDim2.new(0, 1, 1, -32), Position = UDim2.new(1, 0, 0, 16), BorderSizePixel = 0, Parent = sidebar }),
-		{ BackgroundColor3 = "Stroke", BackgroundTransparency = "StrokeTransparency" })
-	local logo = create("Frame", {
-		Size = UDim2.fromOffset(38, 38), AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 16),
-		BorderSizePixel = 0, Parent = sidebar,
+	-- Sidebar: icons only, expands over the content on hover to show tab names.
+	local sidebar = create("Frame", {
+		Name = "Sidebar", Size = UDim2.new(0, SIDEBAR, 1, 0), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ZIndex = 5, Parent = main,
 	})
-	round(logo, UDim.new(0, 12))
+	round(sidebar, UDim.new(0, 24))
+	local sideStroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Transparency = 1, Parent = sidebar })
+	local sideLine = themed(create("Frame", { Size = UDim2.new(0, 1, 1, -40), Position = UDim2.new(1, -1, 0, 20), BorderSizePixel = 0, ZIndex = 5, Parent = sidebar }),
+		{ BackgroundColor3 = "Stroke", BackgroundTransparency = "StrokeTransparency" })
+	local logo = create("TextButton", {
+		Name = "Logo", Size = UDim2.fromOffset(40, 40), Position = UDim2.fromOffset(16, 16),
+		Text = "", AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 6, Parent = sidebar,
+	})
+	round(logo, UDim.new(0, 13))
 	local logoText = DotText.new(logo, {
-		Text = string.sub(self.Name, 1, 1), Dot = 3, Gap = 1,
+		Text = string.sub(self.Name, 1, 1), Dot = 3, Gap = 1, ZIndex = 7,
 		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	})
+	local nameLabel = label(sidebar, self.Name, 15, FONT_BOLD, {
+		TextTransparency = 1, Position = UDim2.fromOffset(68, 16), Size = UDim2.new(0, 128, 0, 40), ZIndex = 6,
 	})
 	paint(function()
 		logo.BackgroundColor3 = Theme.Active
 		logoText:SetColor(Theme.OnActive)
+		nameLabel.TextColor3 = Theme.Text
+		sideStroke.Color = Theme.Stroke
 	end)
 
 	local tabList = create("ScrollingFrame", {
-		Name = "Tabs", Position = UDim2.fromOffset(0, 70), Size = UDim2.new(1, 0, 1, -80),
-		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
+		Name = "Tabs", Position = UDim2.fromOffset(0, 76), Size = UDim2.new(1, 0, 1, -88),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0, ZIndex = 5,
 		CanvasSize = UDim2.new(), ScrollingDirection = Enum.ScrollingDirection.Y, Parent = sidebar,
 	})
 	local indicator = create("Frame", {
-		Name = "Indicator", Size = UDim2.fromOffset(40, 40), AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0, 0), BorderSizePixel = 0, Visible = false, ZIndex = 1, Parent = tabList,
+		Name = "Indicator", Size = UDim2.new(1, -24, 0, 40), Position = UDim2.fromOffset(12, 0),
+		BorderSizePixel = 0, Visible = false, ZIndex = 5, Parent = tabList,
 	})
-	round(indicator, UDim.new(0, 12))
+	round(indicator, UDim.new(0, 13))
 	themed(indicator, { BackgroundColor3 = "Active" })
-	self._tabList, self._indicator = tabList, indicator
+	self._tabList, self._indicator, self._sidebar = tabList, indicator, sidebar
+	self._tabLabels = {}
+
+	-- Expand / collapse. The leave is delayed a moment so moving between
+	-- buttons doesn't flicker the panel.
+	self._sideOpen = false
+	local hoverToken = 0
+	function self._setSidebar(_, open)
+		if self._sideOpen == open then
+			return
+		end
+		self._sideOpen = open
+		local width = open and SIDEBAR_OPEN or SIDEBAR
+		Anim.spring(sidebar, { Size = UDim2.new(0, width, 1, 0) }, 0.45)
+		local panel = math.min(Theme.BackgroundTransparency, 0.06)
+		Anim.to(sidebar, {
+			BackgroundColor3 = Theme.Background,
+			BackgroundTransparency = open and panel or 1,
+		}, 0.25)
+		Anim.to(sideStroke, { Transparency = open and Theme.StrokeTransparency or 1 }, 0.25)
+		Anim.to(sideLine, { BackgroundTransparency = open and 1 or Theme.StrokeTransparency }, 0.2)
+		Anim.to(nameLabel, { TextTransparency = open and 0 or 1 }, open and 0.3 or 0.12)
+		for _, lbl in ipairs(self._tabLabels) do
+			Anim.to(lbl, { TextTransparency = open and 0 or 1 }, open and 0.3 or 0.12)
+		end
+	end
+	local function hoverIn()
+		hoverToken = hoverToken + 1
+		self:_setSidebar(true)
+	end
+	local function hoverOut()
+		hoverToken = hoverToken + 1
+		local token = hoverToken
+		task.delay(0.18, function()
+			if token ~= hoverToken then
+				return
+			end
+			-- MouseLeave can fire while moving onto a child, so check the
+			-- pointer is really outside before closing.
+			local ok, over = pcall(function()
+				local m = UserInputService:GetMouseLocation()
+				local inset = GuiService:GetGuiInset()
+				return inside(sidebar, Vector2.new(m.X, m.Y - inset.Y))
+			end)
+			if ok and over then
+				return
+			end
+			self:_setSidebar(false)
+		end)
+	end
+	self._sideHoverIn, self._sideHoverOut = hoverIn, hoverOut
+	if not UserInputService.TouchEnabled then
+		self._maid:Give(sidebar.MouseEnter:Connect(hoverIn))
+		self._maid:Give(sidebar.MouseLeave:Connect(hoverOut))
+		self._maid:Give(logo.MouseEnter:Connect(hoverIn))
+		self._maid:Give(tabList.MouseLeave:Connect(hoverOut))
+	end
+	-- Touch: tap the logo to open or close the panel.
+	self._maid:Give(logo.Activated:Connect(function()
+		self:_setSidebar(not self._sideOpen)
+	end))
 
 	-- Content
 	local contentFrame = create("Frame", {
-		Name = "Content", Position = UDim2.fromOffset(SIDEBAR + 1, 0), Size = UDim2.new(1, -(SIDEBAR + 1), 1, 0),
+		Name = "Content", Position = UDim2.fromOffset(SIDEBAR, 0), Size = UDim2.new(1, -SIDEBAR, 1, 0),
 		BackgroundTransparency = 1, Parent = main,
 	})
 	local topbar = create("Frame", { Name = "Topbar", Size = UDim2.new(1, 0, 0, TOP), BackgroundTransparency = 1, Parent = contentFrame })
-	local title = DotText.new(topbar, { Text = "", Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 20, 0.5, 0) })
+	local title = DotText.new(topbar, { Text = "", Dot = 4, Gap = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 24, 0.5, 2) })
 	local caret = create("Frame", {
-		Size = UDim2.fromOffset(9, 27), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 26, 0.5, 0),
+		Size = UDim2.fromOffset(12, 34), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 30, 0.5, 2),
 		BorderSizePixel = 0, Parent = topbar,
 	})
 	paint(function()
@@ -972,12 +1044,12 @@ function Dotframe:CreateWindow(settings)
 	self._title, self._caret = title, caret
 
 	local search = create("TextBox", {
-		Name = "Search", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -60, 0.5, 0),
-		Size = UDim2.fromOffset(160, 32), Text = "", PlaceholderText = "Search", ClearTextOnFocus = false,
+		Name = "Search", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -64, 0.5, 0),
+		Size = UDim2.fromOffset(170, 36), Text = "", PlaceholderText = "Search", ClearTextOnFocus = false,
 		FontFace = FONT_UI, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0, Parent = topbar,
 	})
-	round(search, UDim.new(0, 10))
-	padding(search, 0, 10, 0, 12)
+	round(search, UDim.new(0, 12))
+	padding(search, 0, 12, 0, 14)
 	themed(search, {
 		BackgroundColor3 = "Field", BackgroundTransparency = "FieldTransparency",
 		TextColor3 = "Text", PlaceholderColor3 = "SubText",
@@ -990,8 +1062,8 @@ function Dotframe:CreateWindow(settings)
 	end))
 
 	local hide = create("TextButton", {
-		Name = "Hide", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -18, 0.5, 0),
-		Size = UDim2.fromOffset(30, 30), Text = "", AutoButtonColor = false, BorderSizePixel = 0, Parent = topbar,
+		Name = "Hide", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -20, 0.5, 0),
+		Size = UDim2.fromOffset(34, 34), Text = "", AutoButtonColor = false, BorderSizePixel = 0, Parent = topbar,
 	})
 	round(hide)
 	local bar1 = create("Frame", { Size = UDim2.fromOffset(12, 2), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Rotation = 45, BorderSizePixel = 0, Parent = hide })
@@ -1235,7 +1307,7 @@ function WindowClass:_typeTitle(text)
 	local token = self._titleToken
 	local title, caret = self._title, self._caret
 	local function place()
-		caret.Position = UDim2.new(0, 20 + title.Width + 8, 0.5, 0)
+		caret.Position = UDim2.new(0, 24 + title.Width + 8, 0.5, 2)
 	end
 	if Anim.Reduce then
 		title:SetText(text)
@@ -1268,10 +1340,14 @@ function WindowClass:_select(tab)
 	tab._page.Position = UDim2.fromOffset(0, 14)
 	Anim.to(tab._page, { Position = UDim2.fromOffset(0, 0) }, 0.45)
 	self._indicator.Visible = true
-	Anim.spring(self._indicator, { Position = UDim2.new(0.5, 0, 0, tab._button.Position.Y.Offset) }, 0.5)
+	Anim.spring(self._indicator, { Position = UDim2.fromOffset(12, tab._button.Position.Y.Offset) }, 0.5)
 	self:_typeTitle(string.upper(tab.Name))
 	for _, t in ipairs(self._tabs) do
 		t:_paintButton()
+	end
+	tab:_popTiles()
+	if UserInputService.TouchEnabled and self._setSidebar then
+		self:_setSidebar(false)
 	end
 end
 
@@ -1308,25 +1384,32 @@ function WindowClass:CreateTab(name, icon)
 		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false, Parent = self._pages,
 	})
 	themed(page, { ScrollBarImageColor3 = "SubText" })
-	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
-	padding(page, 2, 18, 20, 18)
+	create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
+	padding(page, 4, 24, 24, 24)
 	tab._page = page
 
+	-- Full-width button: icon sits in the collapsed strip, the name fades in
+	-- to its right when the sidebar opens.
 	local button = create("TextButton", {
-		Name = tab.Name, Size = UDim2.fromOffset(40, 40), AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0, (index - 1) * 48), BackgroundTransparency = 1, Text = "",
-		AutoButtonColor = false, ZIndex = 2, Parent = self._tabList,
+		Name = tab.Name, Size = UDim2.new(1, -24, 0, 40), Position = UDim2.fromOffset(12, (index - 1) * 48),
+		BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 6, Parent = self._tabList,
 	})
 	tab._button = button
 	local image, dots
 	if isAssetIcon(icon) then
 		image = create("ImageLabel", {
-			Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-			BackgroundTransparency = 1, Image = assetUrl(icon), ZIndex = 3, Parent = button,
+			Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 24, 0.5, 0),
+			BackgroundTransparency = 1, Image = assetUrl(icon), ZIndex = 7, Parent = button,
 		})
 	else
-		dots = DotText.new(button, { Text = string.sub(tab.Name, 1, 1), Dot = 2, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 3 })
+		dots = DotText.new(button, { Text = string.sub(tab.Name, 1, 1), Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 24, 0.5, 0), ZIndex = 7 })
 	end
+	local nameL = label(button, tab.Name, 14, FONT_UI, {
+		Position = UDim2.fromOffset(50, 0), Size = UDim2.new(1, -58, 1, 0), ZIndex = 7,
+		TextTransparency = self._sideOpen and 0 or 1,
+	})
+	table.insert(self._tabLabels, nameL)
+	tab._nameLabel = nameL
 	function tab._paintButton()
 		local active = self._current == tab
 		local color = active and Theme.OnActive or Theme.SubText
@@ -1335,9 +1418,14 @@ function WindowClass:CreateTab(name, icon)
 		else
 			dots:SetColor(color)
 		end
+		nameL.TextColor3 = active and Theme.OnActive or Theme.Text
+		nameL.FontFace = active and FONT_BOLD or FONT_UI
 	end
 	paint(tab._paintButton)
 	self._tabList.CanvasSize = UDim2.fromOffset(0, index * 48)
+	if not UserInputService.TouchEnabled then
+		self._maid:Give(button.MouseEnter:Connect(self._sideHoverIn))
+	end
 	self._maid:Give(button.Activated:Connect(function()
 		self:_select(tab)
 	end))
@@ -1348,6 +1436,7 @@ function WindowClass:CreateTab(name, icon)
 end
 
 function Tab:_nextOrder()
+	self._lastBlock = nil
 	self._order = self._order + 1
 	return self._order
 end
@@ -1357,7 +1446,7 @@ function Tab:_row(height, kind)
 		Name = kind, Size = UDim2.new(1, 0, 0, height), BorderSizePixel = 0,
 		LayoutOrder = self:_nextOrder(), Parent = self._page,
 	})
-	round(row, UDim.new(0, 14))
+	round(row, UDim.new(0, 16))
 	themed(row, { BackgroundColor3 = "Surface", BackgroundTransparency = "SurfaceTransparency" })
 	return row
 end
@@ -1434,6 +1523,9 @@ function Tab:_refresh()
 			end
 		end
 	end
+	for _, block in ipairs(self._blocks or {}) do
+		self:_layoutBlock(block)
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -1443,11 +1535,11 @@ end
 function Tab:CreateSection(name)
 	local section = { Type = "Section", Name = name, _items = {}, _collapsed = false }
 	local row = create("TextButton", {
-		Name = "Section", Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "",
+		Name = "Section", Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, Text = "",
 		AutoButtonColor = false, LayoutOrder = self:_nextOrder(), Parent = self._page,
 	})
-	local text = label(row, string.upper(name or ""), 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(6, 4), Size = UDim2.new(1, -40, 1, -4) })
-	local sign = label(row, "-", 14, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -6, 0, 4), Size = UDim2.new(0, 20, 1, -4), TextXAlignment = Enum.TextXAlignment.Right })
+	local text = label(row, string.upper(name or ""), 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(8, 14), Size = UDim2.new(1, -40, 1, -14) })
+	local sign = label(row, "-", 14, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 14), Size = UDim2.new(0, 20, 1, -14), TextXAlignment = Enum.TextXAlignment.Right })
 	paint(function()
 		text.TextColor3 = Theme.SubText
 		sign.TextColor3 = Theme.SubText
@@ -1469,7 +1561,7 @@ end
 
 function Tab:CreateDivider()
 	local divider = { Type = "Divider" }
-	local row = create("Frame", { Name = "Divider", Size = UDim2.new(1, 0, 0, 9), BackgroundTransparency = 1, LayoutOrder = self:_nextOrder(), Parent = self._page })
+	local row = create("Frame", { Name = "Divider", Size = UDim2.new(1, 0, 0, 12), BackgroundTransparency = 1, LayoutOrder = self:_nextOrder(), Parent = self._page })
 	local line = create("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, Parent = row })
 	themed(line, { BackgroundColor3 = "Stroke", BackgroundTransparency = "StrokeTransparency" })
 	self:_register(divider, row, "")
@@ -1481,15 +1573,15 @@ end
 
 function Tab:CreateLabel(text, icon, color, ignoreTheme)
 	local lbl = { Type = "Label", Text = text }
-	local row = self:_row(40, "Label")
-	local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.5, 0), BorderSizePixel = 0, Parent = row })
+	local row = self:_row(48, "Label")
+	local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 18, 0.5, 0), BorderSizePixel = 0, Parent = row })
 	round(dot)
 	local img
 	if isAssetIcon(icon) then
 		dot.Visible = false
-		img = create("ImageLabel", { Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0), BackgroundTransparency = 1, Image = assetUrl(icon), Parent = row })
+		img = create("ImageLabel", { Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 16, 0.5, 0), BackgroundTransparency = 1, Image = assetUrl(icon), Parent = row })
 	end
-	local t = label(row, text, 14, FONT_UI, { Position = UDim2.fromOffset(34, 0), Size = UDim2.new(1, -48, 1, 0) })
+	local t = label(row, text, 14, FONT_UI, { Position = UDim2.fromOffset(38, 0), Size = UDim2.new(1, -56, 1, 0) })
 	local custom = color
 	paint(function()
 		t.TextColor3 = (custom and ignoreTheme) and custom or Theme.Text
@@ -1520,8 +1612,8 @@ function Tab:CreateParagraph(s)
 	s.Type = "Paragraph"
 	local row = self:_row(0, "Paragraph")
 	row.AutomaticSize = Enum.AutomaticSize.Y
-	padding(row, 12, 14, 12, 14)
-	create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
+	padding(row, 16, 18, 16, 18)
+	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
 	local titleL = label(row, s.Title or "", 14, FONT_BOLD, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1 })
 	local body = label(row, s.Content or "", 13, FONT_UI, {
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
@@ -1544,10 +1636,13 @@ end
 function Tab:CreateButton(s)
 	s = s or {}
 	s.Type = "Button"
-	local row = self:_row(44, "Button")
+	if s.Style == "Hold" then
+		return self:_holdTile(s)
+	end
+	local row = self:_row(52, "Button")
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -60, 1, 0) })
-	local pill = create("Frame", { Size = UDim2.fromOffset(28, 28), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), BorderSizePixel = 0, Parent = row })
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -60, 1, 0) })
+	local pill = create("Frame", { Size = UDim2.fromOffset(32, 32), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), BorderSizePixel = 0, Parent = row })
 	round(pill)
 	local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, Parent = pill })
 	round(dot)
@@ -1588,12 +1683,15 @@ function Tab:CreateToggle(s)
 	s = s or {}
 	s.Type = "Toggle"
 	s.CurrentValue = s.CurrentValue and true or false
-	local row = self:_row(44, "Toggle")
+	if s.Style == "Tile" then
+		return self:_toggleTile(s)
+	end
+	local row = self:_row(52, "Toggle")
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -80, 1, 0) })
-	local track = create("Frame", { Size = UDim2.fromOffset(42, 26), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), BorderSizePixel = 0, Parent = row })
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -80, 1, 0) })
+	local track = create("Frame", { Size = UDim2.fromOffset(46, 28), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), BorderSizePixel = 0, Parent = row })
 	round(track)
-	local knob = create("Frame", { Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), BorderSizePixel = 0, Parent = track })
+	local knob = create("Frame", { Size = UDim2.fromOffset(22, 22), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), BorderSizePixel = 0, Parent = track })
 	round(knob)
 
 	function s._paint()
@@ -1604,7 +1702,7 @@ function Tab:CreateToggle(s)
 			BackgroundTransparency = on and 0 or Theme.TrackTransparency,
 		}, 0.25)
 		Anim.to(knob, { BackgroundColor3 = on and Theme.KnobOn or Theme.Knob }, 0.25)
-		Anim.spring(knob, { Position = UDim2.new(0, on and 19 or 3, 0.5, 0) }, 0.4)
+		Anim.spring(knob, { Position = UDim2.new(0, on and 21 or 3, 0.5, 0) }, 0.4)
 	end
 	paint(s._paint)
 	self:_hover(row, hit)
@@ -1645,12 +1743,15 @@ function Tab:CreateSlider(s)
 		return tonumber(string.format("%." .. decimals .. "f", v))
 	end
 	s.CurrentValue = snap(s.CurrentValue or min)
+	if s.Style == "DotColumns" or s.Style == "Dial" then
+		return self:_sliderTile(s, snap, decimals)
+	end
 
-	local row = self:_row(62, "Slider")
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -150, 0, 22) })
-	local value = label(row, "", 13, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 8), Size = UDim2.new(0, 130, 0, 22), TextXAlignment = Enum.TextXAlignment.Right })
-	local hit = create("TextButton", { Position = UDim2.new(0, 6, 0, 32), Size = UDim2.new(1, -12, 0, 26), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local track = create("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.new(1, -16, 0, 4), BorderSizePixel = 0, Parent = hit })
+	local row = self:_row(74, "Slider")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 12), Size = UDim2.new(1, -160, 0, 22) })
+	local value = label(row, "", 13, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -18, 0, 12), Size = UDim2.new(0, 130, 0, 22), TextXAlignment = Enum.TextXAlignment.Right })
+	local hit = create("TextButton", { Position = UDim2.new(0, 8, 0, 38), Size = UDim2.new(1, -16, 0, 30), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local track = create("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0), Size = UDim2.new(1, -20, 0, 6), BorderSizePixel = 0, Parent = hit })
 	round(track)
 	local fill = create("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0, Parent = track })
 	round(fill)
@@ -1731,10 +1832,10 @@ function Tab:CreateInput(s)
 	s = s or {}
 	s.Type = "Input"
 	s.CurrentValue = s.CurrentValue or ""
-	local row = self:_row(48, "Input")
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -220, 1, 0) })
+	local row = self:_row(54, "Input")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -220, 1, 0) })
 	local box = create("TextBox", {
-		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(190, 32),
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(200, 34),
 		Text = s.CurrentValue, PlaceholderText = s.PlaceholderText or "", ClearTextOnFocus = false,
 		FontFace = FONT_UI, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right,
 		TextTruncate = Enum.TextTruncate.AtEnd, BorderSizePixel = 0, Parent = row,
@@ -1789,11 +1890,11 @@ function Tab:CreateDropdown(s)
 		s.CurrentOption = { s.CurrentOption[1] }
 	end
 
-	local HEAD, ITEM, MAXSHOW = 44, 34, 6
+	local HEAD, ITEM, MAXSHOW = 52, 36, 6
 	local row = self:_row(HEAD, "Dropdown")
 	row.ClipsDescendants = true
 	local head = create("TextButton", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0.5, -14, 1, 0) })
+	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(0.5, -14, 1, 0) })
 	local current = label(head, "", 13, FONT_UI, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -36, 0, 0), Size = UDim2.new(0.5, -36, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
 	local sign = label(head, "+", 15, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 0), Size = UDim2.new(0, 20, 1, 0), TextXAlignment = Enum.TextXAlignment.Center })
 	local list = create("ScrollingFrame", {
@@ -1924,27 +2025,67 @@ function Tab:CreateDropdown(s)
 	return s
 end
 
-function Tab:CreateKeybind(s)
-	s = s or {}
+-- Shared by row keybinds and keybind tiles: state, firing, rebinding.
+local function keybindCore(s)
 	s.Type = "Keybind"
 	s.CurrentKeybind = keyName(s.CurrentKeybind or "")
 	s._fired = Signal.new()
-	local row = self:_row(44, "Keybind")
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -130, 1, 0) })
+	function s:_fire(down)
+		if s.HoldToInteract then
+			s._holding = down
+			safeCall(s.Callback, down)
+		elseif down then
+			safeCall(s.Callback)
+		end
+		if down then
+			s._fired:Fire()
+		end
+	end
+	function s:Set(key)
+		s.CurrentKeybind = keyName(key)
+		if s._paint then
+			s._paint()
+		end
+		if s._changed then
+			s._changed:Fire(s.CurrentKeybind)
+		end
+		queueSave()
+	end
+	-- Click the chip: start listening for a new key (click again to cancel).
+	function s:_listen()
+		local previous = Listening
+		if previous == s then
+			Listening = nil
+		else
+			Listening = s
+		end
+		if previous and previous ~= s and previous._paint then
+			previous._paint()
+		end
+		s._paint()
+	end
+	addPin(s)
+	table.insert(Keybinds, s)
+end
+
+local function keyChip(parent, props)
 	local chip = create("TextButton", {
-		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(0, 30),
-		AutomaticSize = Enum.AutomaticSize.X, Text = "", FontFace = FONT_MONO_BOLD, TextSize = 12,
-		AutoButtonColor = false, BorderSizePixel = 0, Parent = row,
+		Size = UDim2.fromOffset(0, 32), AutomaticSize = Enum.AutomaticSize.X, Text = "",
+		FontFace = FONT_MONO_BOLD, TextSize = 12, AutoButtonColor = false, BorderSizePixel = 0, Parent = parent,
 	})
+	local minWidth = props.MinWidth or 60
+	for k, v in pairs(props) do
+		if k ~= "MinWidth" then
+			chip[k] = v
+		end
+	end
 	round(chip, UDim.new(0, 9))
 	padding(chip, 0, 12, 0, 12)
-	create("UISizeConstraint", { MinSize = Vector2.new(60, 30), Parent = chip })
+	create("UISizeConstraint", { MinSize = Vector2.new(minWidth, 0), Parent = chip })
 	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Parent = chip })
 	local blink
-
-	function s._paint()
+	return chip, function(s)
 		local listening = Listening == s
-		name.TextColor3 = Theme.Text
 		chip.Text = listening and "PRESS..." or keyLabel(s.CurrentKeybind)
 		chip.TextColor3 = Theme.Text
 		chip.BackgroundColor3 = Theme.Field
@@ -1960,40 +2101,23 @@ function Tab:CreateKeybind(s)
 			blink = Anim.loop(chip, { TextTransparency = 0.7 }, 0.4)
 		end
 	end
+end
+
+function Tab:CreateKeybind(s)
+	s = s or {}
+	keybindCore(s)
+	local row = self:_row(52, "Keybind")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -130, 1, 0) })
+	local chip, paintChip = keyChip(row, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0) })
+	function s._paint()
+		name.TextColor3 = Theme.Text
+		paintChip(s)
+	end
 	paint(s._paint)
 	self:_hover(row)
 	self:_register(s, row, s.Name)
-	addPin(s)
-	table.insert(Keybinds, s)
-
-	function s:_fire(down)
-		if s.HoldToInteract then
-			s._holding = down
-			safeCall(s.Callback, down)
-		elseif down then
-			safeCall(s.Callback)
-		end
-		if down then
-			s._fired:Fire()
-		end
-	end
-	function s:Set(key)
-		s.CurrentKeybind = keyName(key)
-		s._paint()
-		s._changed:Fire(s.CurrentKeybind)
-		queueSave()
-	end
 	self._window._maid:Give(chip.Activated:Connect(function()
-		local previous = Listening
-		if previous == s then
-			Listening = nil
-		else
-			Listening = s
-		end
-		if previous and previous ~= s then
-			previous._paint()
-		end
-		s._paint()
+		s:_listen()
 	end))
 	return s
 end
@@ -2003,16 +2127,16 @@ function Tab:CreateColorPicker(s)
 	s.Type = "ColorPicker"
 	s.Color = s.Color or Color3.fromRGB(255, 255, 255)
 	local h, sat, val = s.Color:ToHSV()
-	local HEAD, BODY = 44, 136
+	local HEAD, BODY = 52, 136
 	local row = self:_row(HEAD, "ColorPicker")
 	row.ClipsDescendants = true
 	local head = create("TextButton", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -150, 1, 0) })
+	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -150, 1, 0) })
 	local hexText = label(head, "", 12, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -62, 0, 0), Size = UDim2.fromOffset(80, HEAD), TextXAlignment = Enum.TextXAlignment.Right })
 	local swatch = create("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(40, 24), BorderSizePixel = 0, Parent = head })
 	round(swatch, UDim.new(0, 8))
 
-	local svBox = create("Frame", { Position = UDim2.fromOffset(14, HEAD + 4), Size = UDim2.fromOffset(200, 116), BorderSizePixel = 0, Parent = row })
+	local svBox = create("Frame", { Position = UDim2.fromOffset(18, HEAD + 4), Size = UDim2.fromOffset(200, 116), BorderSizePixel = 0, Parent = row })
 	round(svBox, UDim.new(0, 10))
 	local white = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = svBox })
 	round(white, UDim.new(0, 10))
@@ -2024,7 +2148,7 @@ function Tab:CreateColorPicker(s)
 	round(svCursor)
 	create("UIStroke", { Color = Color3.new(1, 1, 1), Thickness = 2, Parent = svCursor })
 
-	local hueBar = create("Frame", { Position = UDim2.fromOffset(226, HEAD + 4), Size = UDim2.fromOffset(14, 116), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = row })
+	local hueBar = create("Frame", { Position = UDim2.fromOffset(230, HEAD + 4), Size = UDim2.fromOffset(14, 116), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = row })
 	round(hueBar, UDim.new(0, 7))
 	local keys = {}
 	for i = 0, 6 do
@@ -2134,10 +2258,638 @@ function Tab:CreateColorPicker(s)
 end
 
 --------------------------------------------------------------------------------
+-- Tiles: the bento grid. Tile elements created one after another share a
+-- grid; any normal row in between starts a new one.
+--------------------------------------------------------------------------------
+
+local TILE_H, TILE_GAP = 116, 10
+
+local function scaleOf(inst)
+	return inst:FindFirstChild("PressScale") or create("UIScale", { Name = "PressScale", Parent = inst })
+end
+
+local function tileCaption(tile, text)
+	local l = label(tile, string.upper(text or ""), 11, FONT_MONO_BOLD, {
+		Position = UDim2.fromOffset(16, 12), Size = UDim2.new(1, -32, 0, 16), ZIndex = 2,
+	})
+	return l
+end
+
+function Tab:_columns(frame)
+	local width = frame.AbsoluteSize.X
+	if width <= 0 then
+		width = WIN_W - SIDEBAR - 48
+	end
+	return width >= 440 and 4 or 2
+end
+
+function Tab:_grid()
+	if self._lastBlock then
+		return self._lastBlock
+	end
+	local frame = create("Frame", {
+		Name = "Tiles", Size = UDim2.new(1, 0, 0, TILE_H), BackgroundTransparency = 1,
+		LayoutOrder = self:_nextOrder(), Parent = self._page,
+	})
+	local block = { Frame = frame, Tiles = {}, Cols = 0 }
+	self._blocks = self._blocks or {}
+	table.insert(self._blocks, block)
+	self._lastBlock = block
+	local tab = self
+	self._window._maid:Give(frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		if block.Cols ~= tab:_columns(frame) then
+			tab:_layoutBlock(block)
+		end
+	end))
+	return block
+end
+
+-- Places each visible tile in the first free cell that fits its span.
+-- Positions use scale + offset, so resizing the window needs no relayout.
+function Tab:_layoutBlock(block)
+	local cols = self:_columns(block.Frame)
+	block.Cols = cols
+	local used, rows, gap = {}, 0, TILE_GAP
+	local function free(r, c, w, h)
+		for y = r, r + h - 1 do
+			for x = c, c + w - 1 do
+				if x >= cols or used[y * cols + x] then
+					return false
+				end
+			end
+		end
+		return true
+	end
+	for _, tile in ipairs(block.Tiles) do
+		local frame = tile.Frame
+		if frame.Visible and frame.Parent ~= nil and not tile.Dead then
+			local w, h = math.min(tile.Span[1], cols), tile.Span[2]
+			local r, c = 0, 0
+			while not free(r, c, w, h) do
+				c = c + 1
+				if c + w > cols then
+					c, r = 0, r + 1
+				end
+			end
+			for y = r, r + h - 1 do
+				for x = c, c + w - 1 do
+					used[y * cols + x] = true
+				end
+			end
+			rows = math.max(rows, r + h)
+			frame.Position = UDim2.new(c / cols, c * gap / cols, 0, r * (TILE_H + gap))
+			frame.Size = UDim2.new(w / cols, (w - 1) * gap - w * gap * (cols - 1) / cols, 0, h * TILE_H + (h - 1) * gap)
+		end
+	end
+	block.Frame.Visible = rows > 0
+	block.Frame.Size = UDim2.new(1, 0, 0, math.max(0, rows * (TILE_H + gap) - gap))
+end
+
+function Tab:_tile(kind, span, defaultSpan)
+	local block = self:_grid()
+	span = type(span) == "table" and span or defaultSpan or { 1, 1 }
+	local frame = create("Frame", {
+		Name = kind, BorderSizePixel = 0, Size = UDim2.fromOffset(0, TILE_H), Parent = block.Frame,
+	})
+	round(frame, UDim.new(0, 20))
+	themed(frame, { BackgroundColor3 = "Surface", BackgroundTransparency = "SurfaceTransparency" })
+	local entry = { Frame = frame, Span = { math.max(1, span[1] or 1), math.max(1, span[2] or 1) } }
+	table.insert(block.Tiles, entry)
+	return frame, entry
+end
+
+-- A thin outline that lights up while the pointer is over a tile.
+function Tab:_tileHover(tile, hit)
+	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Transparency = 1, Parent = tile })
+	paint(function()
+		stroke.Color = Theme.SubText
+	end)
+	local maid = self._window._maid
+	maid:Give(hit.MouseEnter:Connect(function()
+		Anim.to(stroke, { Transparency = 0.55 }, 0.15)
+	end))
+	maid:Give(hit.MouseLeave:Connect(function()
+		Anim.to(stroke, { Transparency = 1 }, 0.25)
+	end))
+end
+
+function Tab:_popTiles()
+	if Anim.Reduce or not self._blocks then
+		return
+	end
+	local i = 0
+	for _, block in ipairs(self._blocks) do
+		for _, tile in ipairs(block.Tiles) do
+			if tile.Frame.Visible and not tile.Dead then
+				i = i + 1
+				local sc = scaleOf(tile.Frame)
+				sc.Scale = 0.9
+				task.delay(math.min(i, 12) * 0.035, function()
+					Anim.spring(sc, { Scale = 1 }, 0.5)
+				end)
+			end
+		end
+	end
+end
+
+function Tab:_registerTile(el, tile, entry, searchText)
+	self:_register(el, tile, searchText)
+	local destroy = el.Destroy
+	el.Destroy = function(...)
+		entry.Dead = true
+		el._dead = true
+		destroy(...)
+		self:_refresh()
+	end
+end
+
+-- Toggle, Style = "Tile": the whole tile flips to the active colour when on.
+function Tab:_toggleTile(s)
+	local tile, entry = self:_tile("Toggle", s.Span, { 1, 1 })
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 4, Parent = tile })
+	local image, glyph
+	if isAssetIcon(s.Icon) then
+		image = create("ImageLabel", { Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, Image = assetUrl(s.Icon), ZIndex = 2, Parent = tile })
+	else
+		glyph = DotText.new(tile, { Text = string.sub(s.Name or "?", 1, 1), Dot = 3, Gap = 1, Position = UDim2.fromOffset(16, 16), ZIndex = 2 })
+	end
+	local track = create("Frame", { Size = UDim2.fromOffset(32, 18), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 16), BorderSizePixel = 0, ZIndex = 2, Parent = tile })
+	round(track)
+	local knob = create("Frame", { Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), BorderSizePixel = 0, ZIndex = 3, Parent = track })
+	round(knob)
+	local name = label(tile, s.Name, 14, FONT_BOLD, { Position = UDim2.new(0, 16, 1, -48), Size = UDim2.new(1, -32, 0, 18), ZIndex = 2 })
+	local state = label(tile, "", 11, FONT_MONO_BOLD, { Position = UDim2.new(0, 16, 1, -28), Size = UDim2.new(1, -32, 0, 14), ZIndex = 2 })
+
+	function s._paint()
+		local on = s.CurrentValue
+		local fg = on and Theme.OnActive or Theme.Text
+		Anim.to(tile, {
+			BackgroundColor3 = on and Theme.Active or Theme.Surface,
+			BackgroundTransparency = on and 0 or Theme.SurfaceTransparency,
+		}, 0.25)
+		name.TextColor3 = fg
+		state.Text = on and "ON" or "OFF"
+		state.TextColor3 = on and Theme.OnActive or Theme.SubText
+		state.TextTransparency = on and 0.35 or 0
+		if image then
+			image.ImageColor3 = fg
+		else
+			glyph:SetColor(fg)
+		end
+		Anim.to(track, {
+			BackgroundColor3 = on and Theme.Accent or Theme.Track,
+			BackgroundTransparency = on and 0 or Theme.TrackTransparency,
+		}, 0.25)
+		knob.BackgroundColor3 = on and Color3.new(1, 1, 1) or Theme.Knob
+		Anim.spring(knob, { Position = UDim2.new(0, on and 17 or 3, 0.5, 0) }, 0.4)
+	end
+	paint(s._paint)
+	self:_tileHover(tile, hit)
+	self:_registerTile(s, tile, entry, s.Name)
+	addPin(s)
+	function s:Set(value)
+		s.CurrentValue = value and true or false
+		s._paint()
+		safeCall(s.Callback, s.CurrentValue)
+		s._changed:Fire(s.CurrentValue)
+		queueSave()
+	end
+	self._window._maid:Give(hit.Activated:Connect(function()
+		press(tile)
+		s:Set(not s.CurrentValue)
+	end))
+	return s
+end
+
+-- Slider, Style = "DotColumns" (big number over a ramp of dot columns)
+-- or Style = "Dial" (a ring of dots). Drag anywhere on the tile.
+function Tab:_sliderTile(s, snap, decimals)
+	local min, max = s.Range[1], s.Range[2]
+	local dial = s.Style == "Dial"
+	local tile, entry = self:_tile("Slider", s.Span, dial and { 1, 1 } or { 2, 2 })
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 4, Parent = tile })
+	local function alpha()
+		if max == min then
+			return 0
+		end
+		return (s.CurrentValue - min) / (max - min)
+	end
+	local function fmt(v)
+		return string.format("%." .. decimals .. "f", v)
+	end
+
+	local dots, lit = {}, {}
+	local show, fromPosition, caption, number, suffix
+
+	if dial then
+		local COUNT, RADIUS = 24, 31
+		local ring = create("Frame", {
+			Size = UDim2.fromOffset(74, 74), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 50),
+			BackgroundTransparency = 1, ZIndex = 2, Parent = tile,
+		})
+		for k = 1, COUNT do
+			local angle = math.rad(135 + (k - 1) / (COUNT - 1) * 270)
+			local d = create("Frame", {
+				Size = UDim2.fromOffset(5, 5), AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.new(0.5, math.cos(angle) * RADIUS, 0.5, math.sin(angle) * RADIUS),
+				BorderSizePixel = 0, ZIndex = 2, Parent = ring,
+			})
+			round(d)
+			dots[k] = d
+		end
+		number = DotText.new(ring, { Text = "", Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 2 })
+		caption = label(tile, string.upper(s.Name or ""), 11, FONT_MONO_BOLD, {
+			Position = UDim2.new(0, 10, 1, -26), Size = UDim2.new(1, -20, 0, 14),
+			TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 2,
+		})
+		show = function()
+			local a = alpha()
+			local count = math.floor(a * (COUNT - 1) + 0.5) + 1
+			for k, d in ipairs(dots) do
+				local on = k <= count
+				local tip = k == count
+				d.BackgroundColor3 = tip and Theme.Accent or (on and Theme.Text or Theme.SubText)
+				d.BackgroundTransparency = on and 0 or 0.7
+				d.Size = tip and UDim2.fromOffset(8, 8) or UDim2.fromOffset(5, 5)
+			end
+			number:SetText(fmt(s.CurrentValue))
+			number:SetColor(Theme.Text)
+		end
+		fromPosition = function(pos)
+			local at, size = ring.AbsolutePosition, ring.AbsoluteSize
+			local dx, dy = pos.X - (at.X + size.X / 2), pos.Y - (at.Y + size.Y / 2)
+			if dx * dx + dy * dy < 36 then
+				return nil
+			end
+			local rel = (math.deg(math.atan2(dy, dx)) - 135) % 360
+			if rel > 270 then
+				rel = rel > 315 and 0 or 270
+			end
+			return rel / 270
+		end
+	else
+		local COLS, MAXDOTS, SIZE, STEP = 12, 8, 7, 11
+		caption = tileCaption(tile, s.Name)
+		number = DotText.new(tile, { Text = "", Dot = 6, Gap = 2, Position = UDim2.fromOffset(16, 36), ZIndex = 2 })
+		suffix = label(tile, s.Suffix and string.upper(s.Suffix) or "", 11, FONT_MONO_BOLD, {
+			Position = UDim2.fromOffset(16, 76), Size = UDim2.fromOffset(120, 14), ZIndex = 2,
+		})
+		local area = create("Frame", {
+			AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 16, 1, -16), Size = UDim2.new(1, -32, 0, MAXDOTS * STEP - (STEP - SIZE)),
+			BackgroundTransparency = 1, ZIndex = 2, Parent = tile,
+		})
+		for i = 1, COLS do
+			local height = 1 + math.floor((i - 1) * (MAXDOTS - 1) / (COLS - 1) + 0.5)
+			local column = create("Frame", {
+				AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new((i - 0.5) / COLS, 0, 1, 0), Size = UDim2.new(0, SIZE, 1, 0),
+				BackgroundTransparency = 1, ZIndex = 2, Parent = area,
+			})
+			local col = {}
+			for k = 1, height do
+				local d = create("Frame", {
+					AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, -(k - 1) * STEP), Size = UDim2.fromOffset(SIZE, SIZE),
+					BorderSizePixel = 0, ZIndex = 2, Parent = column,
+				})
+				round(d)
+				col[k] = d
+			end
+			dots[i] = col
+		end
+		-- Only columns whose state changed are re-coloured.
+		show = function(force)
+			local count = math.floor(alpha() * COLS + 0.5)
+			for i, col in ipairs(dots) do
+				local mode = (i == count and 2) or (i < count and 1) or 0
+				if force or lit[i] ~= mode then
+					lit[i] = mode
+					for _, d in ipairs(col) do
+						d.BackgroundColor3 = mode == 2 and Theme.Accent or (mode == 1 and Theme.Text or Theme.SubText)
+						d.BackgroundTransparency = mode == 0 and 0.72 or 0
+					end
+				end
+			end
+			number:SetText(fmt(s.CurrentValue))
+			number:SetColor(Theme.Text)
+			suffix.Position = UDim2.fromOffset(16 + number.Width + 8, 36 + number.Frame.Size.Y.Offset - 13)
+		end
+		fromPosition = function(pos)
+			return math.clamp((pos.X - area.AbsolutePosition.X) / math.max(1, area.AbsoluteSize.X), 0, 1)
+		end
+	end
+
+	paint(function()
+		caption.TextColor3 = Theme.SubText
+		if suffix then
+			suffix.TextColor3 = Theme.SubText
+		end
+		show(true)
+	end)
+	self:_tileHover(tile, hit)
+	self:_registerTile(s, tile, entry, s.Name)
+
+	local function apply(v, quiet)
+		local new = snap(v)
+		if new == s.CurrentValue and quiet then
+			return
+		end
+		s.CurrentValue = new
+		show(false)
+		safeCall(s.Callback, new)
+		s._changed:Fire(new)
+		queueSave()
+	end
+	function s:Set(v)
+		apply(v, false)
+	end
+	local function fromInput(pos)
+		local a = fromPosition(pos)
+		if a then
+			apply(min + a * (max - min), true)
+		end
+	end
+	self._window._maid:Give(hit.InputBegan:Connect(function(input)
+		if not isPress(input) then
+			return
+		end
+		local sc = scaleOf(tile)
+		Anim.to(sc, { Scale = 0.98 }, 0.1)
+		fromInput(input.Position)
+		local moveConn, endConn
+		moveConn = UserInputService.InputChanged:Connect(function(change)
+			if isMove(change) then
+				fromInput(change.Position)
+			end
+		end)
+		endConn = UserInputService.InputEnded:Connect(function(ended)
+			if ended.UserInputType == input.UserInputType then
+				moveConn:Disconnect()
+				endConn:Disconnect()
+				Anim.spring(sc, { Scale = 1 }, 0.35)
+			end
+		end)
+	end))
+	return s
+end
+
+-- Button, Style = "Hold": fills up while held, runs the callback when full.
+function Tab:_holdTile(s)
+	local holdTime = tonumber(s.HoldTime) or 1
+	local tile, entry = self:_tile("Button", s.Span, { 1, 1 })
+	tile.ClipsDescendants = true
+	local fill = create("Frame", {
+		AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.fromScale(1, 0),
+		BorderSizePixel = 0, ZIndex = 1, Parent = tile,
+	})
+	round(fill, UDim.new(0, 20))
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 4, Parent = tile })
+	local ring = create("Frame", { Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, ZIndex = 2, Parent = tile })
+	round(ring)
+	local ringStroke = create("UIStroke", { Thickness = 2, Parent = ring })
+	local core = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, ZIndex = 2, Parent = ring })
+	round(core)
+	local name = label(tile, s.Name, 14, FONT_BOLD, { Position = UDim2.new(0, 16, 1, -48), Size = UDim2.new(1, -32, 0, 18), ZIndex = 2 })
+	local hint = label(tile, "", 11, FONT_MONO_BOLD, { Position = UDim2.new(0, 16, 1, -28), Size = UDim2.new(1, -32, 0, 14), ZIndex = 2 })
+	local idleHint = "HOLD " .. string.format("%.1f", holdTime) .. "S"
+	hint.Text = idleHint
+	paint(function()
+		fill.BackgroundColor3 = Theme.Accent
+		name.TextColor3 = Theme.Text
+		hint.TextColor3 = Theme.SubText
+		ringStroke.Color = Theme.Text
+		core.BackgroundColor3 = Theme.Accent
+	end)
+	self:_tileHover(tile, hit)
+	self:_registerTile(s, tile, entry, s.Name)
+
+	local token, holding = 0, false
+	local function cancel()
+		if not holding then
+			return
+		end
+		holding = false
+		token = token + 1
+		hint.Text = idleHint
+		Anim.to(fill, { Size = UDim2.fromScale(1, 0) }, 0.3)
+	end
+	self._window._maid:Give(hit.InputBegan:Connect(function(input)
+		if not isPress(input) or holding then
+			return
+		end
+		holding = true
+		token = token + 1
+		local mine = token
+		hint.Text = "KEEP HOLDING"
+		fill.Size = UDim2.fromScale(1, 0)
+		Anim.to(fill, { Size = UDim2.fromScale(1, 1) }, holdTime, Enum.EasingStyle.Linear)
+		local endConn
+		endConn = UserInputService.InputEnded:Connect(function(ended)
+			if ended.UserInputType == input.UserInputType then
+				endConn:Disconnect()
+				if token == mine then
+					cancel()
+				end
+			end
+		end)
+		task.delay(holdTime, function()
+			if token ~= mine or not holding then
+				return
+			end
+			holding = false
+			token = token + 1
+			endConn:Disconnect()
+			press(tile)
+			hint.Text = "DONE"
+			safeCall(s.Callback)
+			task.delay(0.5, function()
+				Anim.to(fill, { Size = UDim2.fromScale(1, 0) }, 0.35)
+				hint.Text = idleHint
+			end)
+		end)
+	end))
+	function s:Set(newName)
+		s.Name = newName
+		name.Text = newName
+		s._search = string.lower(newName)
+	end
+	return s
+end
+
+-- Tab:CreateKeybindTile({ Name, Span, Keybinds = { {Name, CurrentKeybind, HoldToInteract, Flag, Callback}, ... } })
+-- Each entry becomes a full keybind (Flags, :Set, :Pin, rebinding by clicking its key).
+function Tab:CreateKeybindTile(t)
+	t = t or {}
+	t.Type = "KeybindTile"
+	local list = t.Keybinds or {}
+	t.Keybinds = list
+	local rowH = 34
+	local tile, entry = self:_tile("Keybinds", t.Span, { 2, #list <= 2 and 1 or 2 })
+	local caption = tileCaption(tile, t.Name or "Keybinds")
+	local searchText = t.Name or ""
+	local window = self._window
+	local tab = self
+	for i, k in ipairs(list) do
+		keybindCore(k)
+		k._changed = Signal.new()
+		k._tab = self
+		k._search = string.lower(k.Name or "")
+		if k.Flag then
+			Dotframe.Flags[k.Flag] = k
+		end
+		searchText = searchText .. " " .. (k.Name or "")
+		local y = 38 + (i - 1) * rowH
+		local chip, paintChip = keyChip(tile, {
+			Position = UDim2.fromOffset(14, y), Size = UDim2.fromOffset(0, 28), ZIndex = 3, MinWidth = 54, TextSize = 11,
+		})
+		local name = label(tile, k.Name, 13, FONT_UI, { Position = UDim2.fromOffset(84, y), Size = UDim2.new(1, -150, 0, 28), ZIndex = 2 })
+		local mode = label(tile, k.HoldToInteract and "HOLD" or "PRESS", 10, FONT_MONO_BOLD, {
+			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, y), Size = UDim2.fromOffset(50, 28),
+			TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 2,
+		})
+		function k._paint()
+			name.TextColor3 = Theme.Text
+			mode.TextColor3 = Theme.SubText
+			paintChip(k)
+		end
+		paint(k._paint)
+		window._maid:Give(chip.Activated:Connect(function()
+			k:_listen()
+		end))
+		-- Flash the key when it fires.
+		k._fired:Connect(function()
+			chip.BackgroundColor3 = Theme.Accent
+			chip.BackgroundTransparency = 0
+			Anim.to(chip, { BackgroundColor3 = Theme.Field, BackgroundTransparency = Theme.FieldTransparency }, 0.4)
+		end)
+		k.SetVisible = function(_, visible)
+			t:SetVisible(visible)
+		end
+		k.Destroy = function()
+			if k.Flag and Dotframe.Flags[k.Flag] == k then
+				Dotframe.Flags[k.Flag] = nil
+			end
+			local index = table.find(Keybinds, k)
+			if index then
+				table.remove(Keybinds, index)
+			end
+		end
+	end
+	paint(function()
+		caption.TextColor3 = Theme.SubText
+	end)
+	self:_registerTile(t, tile, entry, searchText)
+	local destroy = t.Destroy
+	t.Destroy = function()
+		for _, k in ipairs(list) do
+			k.Destroy()
+		end
+		destroy()
+	end
+	return t
+end
+
+-- Tab:CreateStat({ Name, Value = function() return number end, Suffix, Interval, Decimals, Style = "Equalizer" | "Number", Span })
+-- A live number; the equalizer shows its recent history as bars.
+function Tab:CreateStat(s)
+	s = s or {}
+	s.Type = "Stat"
+	local tile, entry = self:_tile("Stat", s.Span, { 1, 1 })
+	local caption = tileCaption(tile, s.Name)
+	local number = DotText.new(tile, { Text = "--", Dot = 4, Gap = 1, Position = UDim2.fromOffset(16, 34), ZIndex = 2 })
+	local suffix = label(tile, s.Suffix and string.upper(s.Suffix) or "", 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(16, 54), Size = UDim2.fromOffset(80, 14), ZIndex = 2 })
+	local BARS = 12
+	local bars, history = {}, {}
+	if s.Style ~= "Number" then
+		local area = create("Frame", {
+			AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 16, 1, -14), Size = UDim2.new(1, -32, 0, 30),
+			BackgroundTransparency = 1, ZIndex = 2, Parent = tile,
+		})
+		for i = 1, BARS do
+			local bar = create("Frame", {
+				AnchorPoint = Vector2.new(0, 1), Position = UDim2.new((i - 1) / BARS, 0, 1, 0), Size = UDim2.new(1 / BARS, -3, 0, 3),
+				BorderSizePixel = 0, ZIndex = 2, Parent = area,
+			})
+			round(bar, UDim.new(0, 2))
+			bars[i] = bar
+		end
+	end
+	local function show()
+		local v = history[#history]
+		if v then
+			local text = s.Decimals and string.format("%." .. s.Decimals .. "f", v) or tostring(math.floor(v + 0.5))
+			number:SetText(text)
+		end
+		suffix.Position = UDim2.fromOffset(16 + number.Width + 6, 34 + number.Frame.Size.Y.Offset - 13)
+		local top = tonumber(s.Max) or 0
+		for _, h in ipairs(history) do
+			top = math.max(top, h)
+		end
+		for i, bar in ipairs(bars) do
+			local h = history[#history - BARS + i]
+			local height = (h and top > 0) and math.max(3, h / top * 30) or 3
+			Anim.to(bar, { Size = UDim2.new(1 / BARS, -3, 0, height) }, 0.35)
+			bar.BackgroundColor3 = i == BARS and Theme.Accent or Theme.Text
+			bar.BackgroundTransparency = i == BARS and 0 or (h and 0.55 or 0.85)
+		end
+	end
+	paint(function()
+		caption.TextColor3 = Theme.SubText
+		suffix.TextColor3 = Theme.SubText
+		number:SetColor(Theme.Text)
+		show()
+	end)
+	self:_registerTile(s, tile, entry, s.Name)
+	function s:Set(value)
+		value = tonumber(value)
+		if not value then
+			return
+		end
+		s.CurrentNumber = value
+		table.insert(history, value)
+		if #history > BARS then
+			table.remove(history, 1)
+		end
+		show()
+	end
+	if type(s.Value) == "function" then
+		local win = Window
+		task.spawn(function()
+			while Window == win and not s._dead do
+				local ok, v = pcall(s.Value)
+				if ok then
+					s:Set(v)
+				end
+				task.wait(tonumber(s.Interval) or 1)
+			end
+		end)
+	end
+	return s
+end
+
+--------------------------------------------------------------------------------
 -- Notifications: a Dynamic-Island pill that grows, holds, and shrinks away.
 --------------------------------------------------------------------------------
 
 local notifyCount = 0
+-- Measures text with TextService; falls back to an estimate if that fails.
+local function measureText(text, font, size, width)
+	local ok, bounds = pcall(function()
+		local params = Instance.new("GetTextBoundsParams")
+		params.Text = text
+		params.Font = font
+		params.Size = size
+		params.Width = width
+		return TextService:GetTextBoundsAsync(params)
+	end)
+	if ok and typeof(bounds) == "Vector2" and bounds.X > 0 then
+		return bounds.X, bounds.Y
+	end
+	local w = #text * size * 0.55
+	local lines = math.max(1, math.ceil(w / width))
+	return math.min(w, width), lines * math.ceil(size * 1.3)
+end
+
+local NOTIFY_PILL_MAX, NOTIFY_CARD_W = 440, 380
+
 function Dotframe:Notify(s)
 	s = s or {}
 	local win = Window
@@ -2145,18 +2897,21 @@ function Dotframe:Notify(s)
 		return
 	end
 	notifyCount = notifyCount + 1
+	local titleText = string.upper(tostring(s.Title or "Notice"))
+	local content = tostring(s.Content or "")
 	local island = create("Frame", {
 		Name = "Notification", Size = UDim2.fromOffset(40, 40), BackgroundColor3 = Theme.Island,
 		BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true,
 		LayoutOrder = notifyCount, Parent = win._notifyHolder,
 	})
-	round(island)
+	round(island, UDim.new(0, 20))
 	local stroke = create("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 1, Thickness = 1, Parent = island })
-	local inner = create("Frame", { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 40), BackgroundTransparency = 1, Parent = island })
-	create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = inner })
-	padding(inner, 0, 18, 0, 12)
-	local iconHolder = create("Frame", { Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, LayoutOrder = 1, Parent = inner })
+	local iconHolder = create("Frame", {
+		Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(20, 20),
+		BackgroundTransparency = 1, Parent = island,
+	})
 	if isAssetIcon(s.Image) then
+		iconHolder.Size = UDim2.fromOffset(18, 18)
 		create("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = assetUrl(s.Image), Parent = iconHolder })
 	else
 		local dot = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0, Parent = iconHolder })
@@ -2167,25 +2922,45 @@ function Dotframe:Notify(s)
 			TweenService:Create(ring, tweenInfo(1.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, -1, false), { Size = UDim2.fromScale(2.2, 2.2), BackgroundTransparency = 1 }):Play()
 		end
 	end
-	local titleL = label(inner, string.upper(s.Title or "Notice"), 13, FONT_MONO_BOLD, {
-		Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X, TextColor3 = Color3.new(1, 1, 1),
-		TextTruncate = Enum.TextTruncate.None, LayoutOrder = 2, TextTransparency = 1,
+	local titleL = label(island, titleText, 13, FONT_MONO_BOLD, {
+		TextColor3 = Color3.new(1, 1, 1), TextTransparency = 1, Size = UDim2.fromOffset(0, 40), Position = UDim2.fromOffset(38, 0),
 	})
-	local body = label(inner, s.Content or "", 13, FONT_UI, {
-		Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X, TextColor3 = Color3.fromRGB(199, 199, 204),
-		TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 3, TextTransparency = 1,
+	local body = label(island, content, 13, FONT_UI, {
+		TextColor3 = Color3.fromRGB(199, 199, 204), TextTransparency = 1, TextTruncate = Enum.TextTruncate.None,
+		Size = UDim2.fromOffset(0, 40),
 	})
-	create("UISizeConstraint", { MaxSize = Vector2.new(300, 40), Parent = body })
 	local dismiss = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 5, Parent = island })
 
 	task.spawn(function()
-		RunService.Heartbeat:Wait()
-		local width = math.min(440, inner.AbsoluteSize.X)
+		-- Fit the whole message: one pill line when it's short, otherwise a
+		-- card with the title on top and the message wrapped underneath.
+		local titleW = measureText(titleText, FONT_MONO_BOLD, 13, 1000)
+		local bodyW = content ~= "" and measureText(content, FONT_UI, 13, 1000) or 0
+		local width, height
+		local pillW = 38 + titleW + (bodyW > 0 and (10 + bodyW) or 0) + 18
+		if pillW <= NOTIFY_PILL_MAX then
+			width, height = math.ceil(pillW), 40
+			titleL.Size = UDim2.fromOffset(titleW + 2, 40)
+			body.Position = UDim2.fromOffset(38 + titleW + 10, 0)
+			body.Size = UDim2.fromOffset(bodyW + 4, 40)
+		else
+			local inner = NOTIFY_CARD_W - 36
+			local _, bodyH = measureText(content, FONT_UI, 13, inner)
+			width = NOTIFY_CARD_W
+			height = math.ceil(40 + bodyH + 14)
+			titleL.Size = UDim2.fromOffset(NOTIFY_CARD_W - 56, 40)
+			body.TextWrapped = true
+			body.TextYAlignment = Enum.TextYAlignment.Top
+			body.Position = UDim2.fromOffset(18, 38)
+			body.Size = UDim2.fromOffset(inner, bodyH + 4)
+		end
+
 		Anim.to(island, { BackgroundTransparency = 0 }, 0.25)
 		Anim.to(stroke, { Transparency = 0.85 }, 0.25)
 		task.wait(Anim.Reduce and 0 or 0.2)
-		Anim.spring(island, { Size = UDim2.fromOffset(width, 40) }, 0.55)
+		Anim.spring(island, { Size = UDim2.fromOffset(width, height) }, 0.55)
 		Anim.to(titleL, { TextTransparency = 0 }, 0.3)
+		task.wait(Anim.Reduce and 0 or 0.08)
 		Anim.to(body, { TextTransparency = 0 }, 0.3)
 		local closed = false
 		local function close()
@@ -2203,7 +2978,8 @@ function Dotframe:Notify(s)
 			island:Destroy()
 		end
 		dismiss.Activated:Connect(close)
-		task.wait(s.Duration or 6.5)
+		-- Longer messages stay up longer unless a Duration is given.
+		task.wait(s.Duration or math.clamp(3 + #content / 20, 4, 12))
 		close()
 	end)
 end
