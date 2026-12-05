@@ -249,6 +249,30 @@ local function press(row)
 	end)
 end
 
+-- A soft circle that spreads from where the row was pressed.
+local function ripple(row, at, scale, color)
+	if Anim.Reduce then
+		return
+	end
+	local abs, size = row.AbsolutePosition, row.AbsoluteSize
+	scale = (scale and scale > 0) and scale or 1
+	local x, y = size.X / 2, size.Y / 2
+	if at then
+		x, y = at.X - abs.X, at.Y - abs.Y
+	end
+	x, y = x / scale, y / scale
+	local d = math.max(size.X, size.Y) * 2.2 / scale
+	local circle = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(4, 4),
+		BackgroundColor3 = color or Color3.new(1, 1, 1), BackgroundTransparency = 0.86, BorderSizePixel = 0, Parent = row,
+	})
+	round(circle)
+	Anim.to(circle, { Size = UDim2.fromOffset(d, d), BackgroundTransparency = 1 }, 0.55, Enum.EasingStyle.Quad)
+	task.delay(0.6, function()
+		circle:Destroy()
+	end)
+end
+
 --------------------------------------------------------------------------------
 -- Callbacks never break the UI: they run in their own thread inside pcall.
 --------------------------------------------------------------------------------
@@ -515,6 +539,21 @@ function DotText:SetText(text)
 	end
 	self.Width = math.max(0, x - step - self.Gap)
 	self.Frame.Size = UDim2.fromOffset(self.Width, 7 * step - self.Gap)
+end
+
+-- Changes the dot size (used to shrink titles on small screens).
+function DotText:SetDot(dot, gap)
+	if dot == self.Dot and (gap or self.Gap) == self.Gap then
+		return
+	end
+	for _, d in ipairs(self._pool) do
+		d:Destroy()
+	end
+	self._pool = {}
+	self.Dot, self.Gap = dot, gap or self.Gap
+	local text = self.Text or ""
+	self.Text = nil
+	self:SetText(text)
 end
 
 function DotText:SetColor(color)
@@ -807,7 +846,8 @@ for name, id in pairs({
 	["sparkles"] = 138635884129147, ["wand-sparkles"] = 82546429942392, ["code"] = 107380207681249,
 	["terminal"] = 106783148545356, ["plus"] = 111774323017047, ["minus"] = 118026365011536,
 	["person-standing"] = 125020872044147, ["rabbit"] = 98580518804206, ["chevron-down"] = 134243273101015,
-	["chevron-right"] = 92473583511724,
+	["chevron-right"] = 92473583511724, ["smartphone"] = 96623008834511, ["gamepad-2"] = 92483947987410,
+	["mouse-pointer-click"] = 107150227368485, ["circle-dot"] = 82947033619201, ["hand"] = 130703864968637,
 }) do
 	Icons[name] = "rbxassetid://" .. id
 end
@@ -874,7 +914,7 @@ end
 -- Window
 --------------------------------------------------------------------------------
 
-local WIN_W, WIN_H, SIDEBAR, SIDEBAR_OPEN, TOP = 760, 500, 72, 210, 64
+local WIN_W, WIN_H, SIDEBAR, SIDEBAR_OPEN, TOP = 720, 470, 64, 196, 54
 
 local WindowClass = {}
 WindowClass.__index = WindowClass
@@ -1000,9 +1040,10 @@ function Dotframe:CreateWindow(settings)
 
 	-- Notifications stack, top centre.
 	local holder = create("Frame", {
-		Name = "Notifications", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 12),
-		Size = UDim2.new(0, 460, 1, -24), BackgroundTransparency = 1, Parent = notifyGui,
+		Name = "Notifications", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 10),
+		Size = UDim2.new(1, -16, 1, -20), BackgroundTransparency = 1, Parent = notifyGui,
 	})
+	create("UISizeConstraint", { MaxSize = Vector2.new(460, math.huge), Parent = holder })
 	create("UIListLayout", {
 		Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center,
 		SortOrder = Enum.SortOrder.LayoutOrder, Parent = holder,
@@ -1039,11 +1080,6 @@ function Dotframe:CreateWindow(settings)
 	self._bgImage, self._bgDim = bgImage, bgDim
 	self._background = { Source = nil, Transparency = 0, Dim = 0.35, ScaleType = "Crop" }
 	self._effect = { Name = "None", Amount = 40, Particles = {} }
-	self._maid:Give(function()
-		if self._effect.Conn then
-			self._effect.Conn:Disconnect()
-		end
-	end)
 	self._logos = {}
 	self._sideHover = settings.SidebarHover ~= false
 
@@ -1057,10 +1093,10 @@ function Dotframe:CreateWindow(settings)
 	local sideLine = themed(create("Frame", { Size = UDim2.new(0, 1, 1, -40), Position = UDim2.new(1, -1, 0, 20), BorderSizePixel = 0, ZIndex = 5, Parent = sidebar }),
 		{ BackgroundColor3 = "Stroke", BackgroundTransparency = "StrokeTransparency" })
 	local logo = create("TextButton", {
-		Name = "Logo", Size = UDim2.fromOffset(40, 40), Position = UDim2.fromOffset(16, 16),
+		Name = "Logo", Size = UDim2.fromOffset(36, 36), Position = UDim2.fromOffset(14, 12),
 		Text = "", AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 6, Parent = sidebar,
 	})
-	round(logo, UDim.new(0, 13))
+	round(logo, UDim.new(0, 12))
 	local logoText = DotText.new(logo, {
 		Text = string.sub(self.Name, 1, 1), Dot = 3, Gap = 1, ZIndex = 7,
 		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
@@ -1073,7 +1109,7 @@ function Dotframe:CreateWindow(settings)
 	local logoTarget = { Image = logoImage, Dots = logoText, IconSize = 22 }
 	table.insert(self._logos, logoTarget)
 	local nameLabel = label(sidebar, self.Name, 15, FONT_BOLD, {
-		TextTransparency = 1, Position = UDim2.fromOffset(68, 16), Size = UDim2.new(0, 128, 0, 40), ZIndex = 6,
+		TextTransparency = 1, Position = UDim2.fromOffset(60, 12), Size = UDim2.new(0, 124, 0, 36), ZIndex = 6,
 	})
 	paint(function()
 		logo.BackgroundColor3 = Theme.Active
@@ -1086,16 +1122,22 @@ function Dotframe:CreateWindow(settings)
 	end)
 
 	local tabList = create("ScrollingFrame", {
-		Name = "Tabs", Position = UDim2.fromOffset(0, 76), Size = UDim2.new(1, 0, 1, -88),
+		Name = "Tabs", Position = UDim2.fromOffset(0, 62), Size = UDim2.new(1, 0, 1, -72),
 		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0, ZIndex = 5,
 		CanvasSize = UDim2.new(), ScrollingDirection = Enum.ScrollingDirection.Y, Parent = sidebar,
 	})
 	local indicator = create("Frame", {
-		Name = "Indicator", Size = UDim2.new(1, -24, 0, 40), Position = UDim2.fromOffset(12, 0),
+		Name = "Indicator", Size = UDim2.new(1, -20, 0, 38), Position = UDim2.fromOffset(10, 0),
 		BorderSizePixel = 0, Visible = false, ZIndex = 5, Parent = tabList,
 	})
-	round(indicator, UDim.new(0, 13))
+	round(indicator, UDim.new(0, 12))
 	themed(indicator, { BackgroundColor3 = "Active" })
+	local pip = create("Frame", {
+		Size = UDim2.fromOffset(3, 14), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 4, 0.5, 0),
+		BorderSizePixel = 0, ZIndex = 6, Parent = indicator,
+	})
+	round(pip)
+	themed(pip, { BackgroundColor3 = "Accent" })
 	self._tabList, self._indicator, self._sidebar = tabList, indicator, sidebar
 	self._tabLabels = {}
 
@@ -1167,9 +1209,9 @@ function Dotframe:CreateWindow(settings)
 		BackgroundTransparency = 1, Parent = main,
 	})
 	local topbar = create("Frame", { Name = "Topbar", Size = UDim2.new(1, 0, 0, TOP), BackgroundTransparency = 1, Parent = contentFrame })
-	local title = DotText.new(topbar, { Text = "", Dot = 4, Gap = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 24, 0.5, 2) })
+	local title = DotText.new(topbar, { Text = "", Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 18, 0.5, 2) })
 	local caret = create("Frame", {
-		Size = UDim2.fromOffset(12, 34), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 30, 0.5, 2),
+		Size = UDim2.fromOffset(9, 27), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 24, 0.5, 2),
 		BorderSizePixel = 0, Parent = topbar,
 	})
 	paint(function()
@@ -1180,31 +1222,59 @@ function Dotframe:CreateWindow(settings)
 	self._title, self._caret = title, caret
 
 	local search = create("TextBox", {
-		Name = "Search", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -64, 0.5, 0),
-		Size = UDim2.fromOffset(170, 36), Text = "", PlaceholderText = "Search", ClearTextOnFocus = false,
+		Name = "Search", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -54, 0.5, 0),
+		Size = UDim2.fromOffset(150, 32), Text = "", PlaceholderText = "Search", ClearTextOnFocus = false,
 		FontFace = FONT_UI, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0, Parent = topbar,
 	})
-	round(search, UDim.new(0, 12))
-	padding(search, 0, 12, 0, 14)
+	round(search, UDim.new(0, 10))
+	padding(search, 0, 10, 0, 30)
 	themed(search, {
 		BackgroundColor3 = "Field", BackgroundTransparency = "FieldTransparency",
 		TextColor3 = "Text", PlaceholderColor3 = "SubText",
 	})
+	local searchIcon = create("ImageLabel", {
+		Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, -21, 0.5, 0),
+		BackgroundTransparency = 1, Image = Icons["search"] or "", Parent = search,
+	})
+	themed(searchIcon, { ImageColor3 = "SubText" })
+	local searchStroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Transparency = 1, Parent = search })
+	paint(function()
+		searchStroke.Color = Theme.Accent
+	end)
 	self._search = search
 	self._maid:Give(search:GetPropertyChangedSignal("Text"):Connect(function()
 		if self._current then
 			self._current:_refresh()
 		end
 	end))
+	self._maid:Give(search.Focused:Connect(function()
+		Anim.to(searchStroke, { Transparency = 0.3 }, 0.2)
+		self:_layoutTopbar(true)
+	end))
+	self._maid:Give(search.FocusLost:Connect(function()
+		Anim.to(searchStroke, { Transparency = 1 }, 0.25)
+		self:_layoutTopbar(false)
+	end))
 
 	local hide = create("TextButton", {
-		Name = "Hide", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -20, 0.5, 0),
-		Size = UDim2.fromOffset(34, 34), Text = "", AutoButtonColor = false, BorderSizePixel = 0, Parent = topbar,
+		Name = "Hide", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(32, 32), Text = "", AutoButtonColor = false, BorderSizePixel = 0, Parent = topbar,
 	})
 	round(hide)
 	local bar1 = create("Frame", { Size = UDim2.fromOffset(12, 2), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Rotation = 45, BorderSizePixel = 0, Parent = hide })
 	local bar2 = create("Frame", { Size = UDim2.fromOffset(12, 2), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Rotation = -45, BorderSizePixel = 0, Parent = hide })
 	themed(hide, { BackgroundColor3 = "Field", BackgroundTransparency = "FieldTransparency" })
+	local hideTurn = create("UIScale", { Parent = hide })
+	self._maid:Give(hide.MouseEnter:Connect(function()
+		Anim.spring(bar1, { Rotation = 135 }, 0.4)
+		Anim.spring(bar2, { Rotation = 45 }, 0.4)
+		Anim.spring(hideTurn, { Scale = 1.08 }, 0.3)
+	end))
+	self._maid:Give(hide.MouseLeave:Connect(function()
+		Anim.spring(bar1, { Rotation = 45 }, 0.4)
+		Anim.spring(bar2, { Rotation = -45 }, 0.4)
+		Anim.spring(hideTurn, { Scale = 1 }, 0.3)
+	end))
 	themed(bar1, { BackgroundColor3 = "Text" })
 	themed(bar2, { BackgroundColor3 = "Text" })
 	self._maid:Give(hide.Activated:Connect(function()
@@ -1298,15 +1368,27 @@ function Dotframe:CreateWindow(settings)
 	end))
 
 	-- Fit small screens: scale the window down, never up past the user's choice.
+	-- Fit the screen: on small screens the window gets smaller (text stays
+	-- full size); it only scales down below 340×280.
 	local function fit()
 		local view = gui.AbsoluteSize
 		if view.X <= 0 then
 			return
 		end
-		local auto = math.min(1, (view.X - 24) / WIN_W, (view.Y - 24) / WIN_H)
-		mainScale.Scale = math.max(0.45, auto) * self.UserScale
+		local us = self.UserScale
+		local w = math.min(WIN_W, (view.X - 16) / us)
+		local h = math.min(WIN_H, (view.Y - 16) / us)
+		local shrink = math.min(1, w / 340, h / 280)
+		w, h = math.floor(math.max(w, 340)), math.floor(math.max(h, 280))
+		main.Size = UDim2.fromOffset(w, h)
+		self._targetScale = math.max(0.5, shrink) * us
+		if self.Visible then
+			mainScale.Scale = self._targetScale
+		end
+		self.Compact = w < WIN_W - 60 or h < WIN_H - 60
+		self:_layoutTopbar()
 		for _, s in ipairs(self._scales) do
-			s.Scale = self.UserScale
+			s.Scale = us
 		end
 	end
 	self._fit = fit
@@ -1320,8 +1402,7 @@ function Dotframe:CreateWindow(settings)
 	elseif bg then
 		self:SetBackground(bg)
 	end
-	self._blurSize = tonumber(settings.BlurSize) or 12
-	self:SetBlur(settings.Blur ~= false)
+	self:SetBlur(settings.Blur ~= false, settings.BlurStrength or settings.BlurSize or 1)
 	if settings.Effect then
 		local e = settings.Effect
 		if type(e) == "table" then
@@ -1386,9 +1467,10 @@ function WindowClass:SetVisibility(visible)
 	end
 	self.Visible = visible
 	self:SetBlur()
+	self:_effectsPlaying(visible)
 	local main, scale = self._main, self._mainScale
 	local view = self._gui.AbsoluteSize
-	local target = math.max(0.45, math.min(1, (view.X - 24) / WIN_W, (view.Y - 24) / WIN_H)) * self.UserScale
+	local target = self._targetScale or self.UserScale
 	if visible then
 		main.Visible = true
 		scale.Scale = target * 0.9
@@ -1478,67 +1560,188 @@ function WindowClass:SetBackground(image, opts)
 	end
 end
 
--- Window:SetBlur(on, size): blurs the game (not the UI) while the menu is open.
-function WindowClass:SetBlur(on, size)
+-- Window:SetBlur(on, strength 0–1): blurs the game only behind the window.
+-- A near-invisible glass pane sits in front of the camera, exactly over the
+-- window, and a depth-of-field effect blurs what is seen through it. Roblox
+-- shows it at graphics quality 8 and up; below that nothing is drawn.
+-- It only updates when the camera or the window moves.
+function WindowClass:SetBlur(on, strength)
 	if on ~= nil then
 		self._blurOn = on and true or false
 	end
-	if size then
-		self._blurSize = math.clamp(tonumber(size) or 12, 1, 56)
+	if strength then
+		strength = tonumber(strength) or 1
+		if strength > 1 then -- old BlurSize values (1–56)
+			strength = strength / 40
+		end
+		self._blurStrength = math.clamp(strength, 0, 1)
 	end
-	local blur = self._blur
-	if self._blurOn and not blur then
-		blur = create("BlurEffect", { Name = "DotframeBlur", Size = 0, Parent = workspace.CurrentCamera or game:GetService("Lighting") })
-		self._blur = self._maid:Give(blur)
+	local active = self._blurOn and self.Visible
+	if active and not self._glass then
+		self:_buildGlass()
 	end
-	if blur then
-		local target = (self._blurOn and self.Visible) and self._blurSize or 0
-		Anim.to(blur, { Size = target }, 0.35)
-		blur.Enabled = self._blurOn
+	local glass = self._glass
+	if not glass then
+		return
+	end
+	glass.Active = active
+	glass.Dof.NearIntensity = self._blurStrength or 1
+	glass.Dof.Enabled = active
+	glass.Part.Transparency = active and 0.98 or 1
+	if active then
+		glass.Update()
 	end
 end
 
--- Weather and ambient effects drawn behind the window's content.
+function WindowClass:_buildGlass()
+	local main = self._main
+	local glass = { Active = false }
+	self._glass = glass
+	local function camera()
+		return workspace.CurrentCamera
+	end
+	glass.Dof = self._maid:Give(create("DepthOfFieldEffect", {
+		Name = "DotframeBlur", FarIntensity = 0, FocusDistance = 51.6, InFocusRadius = 50,
+		NearIntensity = 1, Enabled = false, Parent = game:GetService("Lighting"),
+	}))
+	glass.Part = self._maid:Give(create("Part", {
+		Name = "DotframeGlass", Material = Enum.Material.Glass, Color = Color3.new(0, 0, 0), Transparency = 1,
+		Size = Vector3.new(1, 1, 0), Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false,
+		CastShadow = false, Locked = true, Parent = camera(),
+	}))
+	glass.Mesh = create("SpecialMesh", { MeshType = Enum.MeshType.Brick, Offset = Vector3.new(0, 0, -0.000001), Parent = glass.Part })
+
+	local DEPTH, INSET = 0.001, 2
+	local function update()
+		if not glass.Active then
+			return
+		end
+		pcall(function()
+			local cam = camera()
+			local pos, size = main.AbsolutePosition, main.AbsoluteSize
+			local x0, y0 = pos.X + INSET, pos.Y + INSET
+			local x1, y1 = pos.X + size.X - INSET, pos.Y + size.Y - INSET
+			local function at(x, y)
+				local ray = cam:ScreenPointToRay(x, y)
+				return ray.Origin + ray.Direction * DEPTH
+			end
+			local tl, tr, br = at(x0, y0), at(x1, y0), at(x1, y1)
+			local cf = cam.CFrame
+			glass.Part.CFrame = CFrame.fromMatrix((tl + br) / 2, cf.XVector, cf.YVector, cf.ZVector)
+			glass.Mesh.Scale = Vector3.new((tr - tl).Magnitude, (tr - br).Magnitude, 0)
+			if glass.Part.Parent ~= cam then
+				glass.Part.Parent = cam
+			end
+		end)
+	end
+	glass.Update = update
+	-- Event-driven: no per-frame work while nothing moves.
+	local camConn
+	local function watchCamera()
+		if camConn then
+			camConn:Disconnect()
+		end
+		local cam = camera()
+		if cam then
+			camConn = cam:GetPropertyChangedSignal("CFrame"):Connect(update)
+		end
+		update()
+	end
+	watchCamera()
+	self._maid:Give(function()
+		if camConn then
+			camConn:Disconnect()
+		end
+	end)
+	self._maid:Give(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(watchCamera))
+	self._maid:Give(main:GetPropertyChangedSignal("AbsolutePosition"):Connect(update))
+	self._maid:Give(main:GetPropertyChangedSignal("AbsoluteSize"):Connect(update))
+end
+
+-- Weather and ambient effects drawn behind the window's content. Every
+-- particle is a looping tween, so the engine animates them with no Lua work
+-- per frame; they pause while the menu is hidden.
 local EFFECTS = { "None", "Rain", "Snow", "Stars", "Fireflies", "Dust" }
 Dotframe.Effects = EFFECTS
 
-local function newParticle(kind, layer, color, fresh)
-	local p = { kind = kind, x = math.random(), y = fresh and math.random() or -0.05, phase = math.random() * 6.28 }
-	local size
-	if kind == "Rain" then
-		p.speed, p.drift = 1.1 + math.random() * 0.7, -0.12
-		size = UDim2.fromOffset(1, 10 + math.random(0, 8))
-		p.alpha = 0.55 + math.random() * 0.25
-	elseif kind == "Snow" then
-		p.speed, p.drift = 0.05 + math.random() * 0.08, 0
-		local d = math.random(2, 5)
-		size = UDim2.fromOffset(d, d)
-		p.alpha = 0.2 + math.random() * 0.4
-	elseif kind == "Stars" then
-		p.speed, p.drift = 0, 0
-		local d = math.random(1, 3)
-		size = UDim2.fromOffset(d, d)
-		p.twinkle = 0.8 + math.random() * 2
-	elseif kind == "Fireflies" then
-		p.speed, p.drift = 0, 0
-		p.ox, p.oy = p.x, p.y
-		size = UDim2.fromOffset(4, 4)
-		p.twinkle = 0.6 + math.random() * 1.2
-	else -- Dust: slow drift upwards
-		p.speed, p.drift = -(0.01 + math.random() * 0.02), 0.01
-		local d = math.random(1, 3)
-		size = UDim2.fromOffset(d, d)
-		p.alpha = 0.5 + math.random() * 0.35
-	end
-	p.frame = create("Frame", {
-		Size = size, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(p.x, p.y),
-		BackgroundColor3 = color, BackgroundTransparency = p.alpha or 0.5, BorderSizePixel = 0,
-		Rotation = kind == "Rain" and 12 or 0, Parent = layer,
+local FX = {
+	Rain = { fall = true, time = { 0.55, 0.9 }, drift = -0.06, size = function() return 1, math.random(10, 18) end, alpha = { 0.45, 0.7 }, rotation = 12 },
+	Snow = { fall = true, time = { 7, 12 }, drift = 0.05, size = function() local d = math.random(2, 5) return d, d end, alpha = { 0.2, 0.55 }, round = true },
+	Dust = { fall = true, rise = true, time = { 14, 24 }, drift = 0.04, size = function() local d = math.random(1, 3) return d, d end, alpha = { 0.45, 0.8 }, round = true },
+	Stars = { size = function() local d = math.random(1, 3) return d, d end, twinkle = { 0.8, 2.6 }, round = true },
+	Fireflies = { size = function() return 4, 4 end, twinkle = { 0.9, 1.8 }, wander = true, round = true },
+}
+
+local function rand(range)
+	return range[1] + math.random() * (range[2] - range[1])
+end
+
+local function loopInfo(t, style, reverses)
+	return TweenInfo.new(t, style or Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, reverses or false)
+end
+
+local function spawnParticle(kind, layer, color)
+	local def = FX[kind]
+	local w, h = def.size()
+	local x = math.random()
+	local frame = create("Frame", {
+		Size = UDim2.fromOffset(w, h), AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = color,
+		BackgroundTransparency = def.alpha and rand(def.alpha) or 0.5, BorderSizePixel = 0,
+		Rotation = def.rotation or 0, Position = UDim2.fromScale(x, math.random()), Parent = layer,
 	})
-	if kind ~= "Rain" then
-		round(p.frame)
+	if def.round then
+		round(frame)
+	end
+	local p = { frame = frame, tweens = {} }
+	if def.fall then
+		-- One pass from a random height, then an endless loop from the edge.
+		local from, to = -0.05, 1.05
+		if def.rise then
+			from, to = 1.05, -0.05
+		end
+		local drift = def.drift * (math.random() * 2 - (def.rise and 1 or 0.4))
+		local time = rand(def.time)
+		local startY = math.random()
+		local first = math.abs(to - startY) / math.abs(to - from)
+		local loop = TweenService:Create(frame, loopInfo(time), { Position = UDim2.fromScale(x + drift, to) })
+		local intro = TweenService:Create(frame, TweenInfo.new(time * first, Enum.EasingStyle.Linear), { Position = UDim2.fromScale(x + drift * first, to) })
+		frame.Position = UDim2.fromScale(x, startY)
+		p.intro = intro
+		p.loop = loop
+		p.from = UDim2.fromScale(x, from)
+		intro.Completed:Connect(function(state)
+			if state == Enum.PlaybackState.Completed and frame.Parent then
+				frame.Position = p.from
+				p.introDone = true
+				loop:Play()
+			end
+		end)
+		table.insert(p.tweens, intro)
+	else
+		local glow = TweenService:Create(frame, loopInfo(rand(def.twinkle), Enum.EasingStyle.Sine, true), { BackgroundTransparency = 0.9 })
+		frame.BackgroundTransparency = 0.1 + math.random() * 0.3
+		table.insert(p.tweens, glow)
+		if def.wander then
+			local tx = math.clamp(x + (math.random() - 0.5) * 0.12, 0, 1)
+			local ty = math.clamp(frame.Position.Y.Scale + (math.random() - 0.5) * 0.14, 0, 1)
+			table.insert(p.tweens, TweenService:Create(frame, loopInfo(3 + math.random() * 4, Enum.EasingStyle.Sine, true), { Position = UDim2.fromScale(tx, ty) }))
+		end
 	end
 	return p
+end
+
+function WindowClass:_effectsPlaying(on)
+	local fx = self._effect
+	on = on and not Anim.Reduce
+	for _, p in ipairs(fx.Particles) do
+		if p.introDone then
+			if on then p.loop:Play() else p.loop:Pause() end
+		else
+			for _, t in ipairs(p.tweens) do
+				if on then t:Play() else t:Pause() end
+			end
+		end
+	end
 end
 
 -- Window:SetEffect(name, { Amount = 5–100, Color = Color3 })
@@ -1546,7 +1749,7 @@ function WindowClass:SetEffect(name, opts)
 	opts = opts or {}
 	local fx = self._effect
 	if name ~= nil then
-		fx.Name = table.find(EFFECTS, name) and name or "None"
+		fx.Name = (table.find(EFFECTS, name) and name) or "None"
 	end
 	if opts.Amount then
 		fx.Amount = math.clamp(math.floor(tonumber(opts.Amount) or 40), 5, 100)
@@ -1554,58 +1757,24 @@ function WindowClass:SetEffect(name, opts)
 	if opts.Color then
 		fx.Color = opts.Color
 	end
-	if fx.Conn then
-		fx.Conn:Disconnect()
-		fx.Conn = nil
-	end
 	for _, p in ipairs(fx.Particles) do
+		for _, t in ipairs(p.tweens) do
+			t:Cancel()
+		end
+		if p.loop then
+			p.loop:Cancel()
+		end
 		p.frame:Destroy()
 	end
 	fx.Particles = {}
 	if fx.Name == "None" then
 		return
 	end
-	local kind, layer = fx.Name, self._fxLayer
 	local color = fx.Color or Theme.Text
 	for i = 1, fx.Amount do
-		fx.Particles[i] = newParticle(kind, layer, color, true)
+		fx.Particles[i] = spawnParticle(fx.Name, self._fxLayer, color)
 	end
-	local clock = 0
-	fx.Conn = RunService.Heartbeat:Connect(function(dt)
-		if not self.Visible or Anim.Reduce then
-			return
-		end
-		clock = clock + dt
-		for i, p in ipairs(fx.Particles) do
-			if p.twinkle then
-				local glow = 0.5 + 0.5 * math.sin(clock * p.twinkle + p.phase)
-				if kind == "Fireflies" then
-					p.x = p.ox + math.sin(clock * 0.3 + p.phase) * 0.04
-					p.y = p.oy + math.cos(clock * 0.23 + p.phase * 1.3) * 0.05
-					p.frame.BackgroundTransparency = 0.15 + glow * 0.75
-				else
-					p.frame.BackgroundTransparency = 0.25 + glow * 0.7
-				end
-			else
-				p.y = p.y + p.speed * dt
-				p.x = p.x + p.drift * dt + (kind == "Snow" and math.sin(clock + p.phase) * 0.02 * dt or 0)
-				if p.y > 1.05 or p.y < -0.06 then
-					p.frame:Destroy()
-					p = newParticle(kind, layer, color, false)
-					if p.speed < 0 then
-						p.y = 1.04
-					end
-					fx.Particles[i] = p
-				end
-				if p.x < -0.02 then
-					p.x = p.x + 1.04
-				elseif p.x > 1.02 then
-					p.x = p.x - 1.04
-				end
-			end
-			p.frame.Position = UDim2.fromScale(p.x, p.y)
-		end
-	end)
+	self:_effectsPlaying(self.Visible)
 end
 
 -- Window:SetLogo(source, { Fill = bool, Tint = bool })
@@ -1715,14 +1884,51 @@ end
 
 function WindowClass:SetReduceMotion(on)
 	Anim.Reduce = on and true or false
+	self:_effectsPlaying(self.Visible)
+end
+
+-- Small windows: smaller title dots, and search shrinks to an icon that
+-- opens over the title when tapped.
+function WindowClass:_layoutTopbar(focused)
+	local search, title, caret = self._search, self._title, self._caret
+	if not search then
+		return
+	end
+	if focused == nil then
+		focused = search:IsFocused()
+	end
+	local width = self._main.Size.X.Offset - SIDEBAR
+	local narrow = width < 520
+	local open = not narrow or focused or search.Text ~= ""
+	local searchW = narrow and (open and (width - 18 - 54) or 32) or 150
+	Anim.to(search, { Size = UDim2.fromOffset(searchW, 32) }, 0.25)
+	search.PlaceholderText = open and "Search" or ""
+	search.TextTransparency = open and 0 or 1
+	title.Frame.Visible = not (narrow and open)
+	caret.Visible = title.Frame.Visible
+	if narrow then
+		title:SetDot(2, 1)
+		caret.Size = UDim2.fromOffset(7, 20)
+	else
+		title:SetDot(3, 1)
+		caret.Size = UDim2.fromOffset(9, 27)
+	end
+	self._titleRoom = width - 18 - 16 - (narrow and 32 or 150) - 54
+	caret.Position = UDim2.new(0, 18 + title.Width + 6, 0.5, 2)
 end
 
 function WindowClass:_typeTitle(text)
+	-- Cut titles that don't fit next to the search box.
+	local step = (self._title.Dot + self._title.Gap) * 6
+	local room = math.floor((self._titleRoom or 400) / step)
+	if room >= 3 and #text > room then
+		text = string.sub(text, 1, room - 1) .. "."
+	end
 	self._titleToken = (self._titleToken or 0) + 1
 	local token = self._titleToken
 	local title, caret = self._title, self._caret
 	local function place()
-		caret.Position = UDim2.new(0, 24 + title.Width + 8, 0.5, 2)
+		caret.Position = UDim2.new(0, 18 + title.Width + 6, 0.5, 2)
 	end
 	if Anim.Reduce then
 		title:SetText(text)
@@ -1751,16 +1957,20 @@ function WindowClass:_select(tab)
 		previous._page.Visible = false
 	end
 	self._search.Text = ""
+	tab._button.BackgroundTransparency = 1
 	tab._page.Visible = true
 	tab._page.Position = UDim2.fromOffset(0, 14)
 	Anim.to(tab._page, { Position = UDim2.fromOffset(0, 0) }, 0.45)
 	self._indicator.Visible = true
-	Anim.spring(self._indicator, { Position = UDim2.fromOffset(12, tab._button.Position.Y.Offset) }, 0.5)
+	Anim.spring(self._indicator, { Position = UDim2.fromOffset(10, tab._button.Position.Y.Offset) }, 0.5)
 	self:_typeTitle(string.upper(tab.Name))
 	for _, t in ipairs(self._tabs) do
 		t:_paintButton()
 	end
 	tab:_popTiles()
+	if tab._onShow then
+		task.spawn(tab._onShow)
+	end
 	if UserInputService.TouchEnabled and self._setSidebar then
 		self:_setSidebar(false)
 	end
@@ -1781,32 +1991,32 @@ function WindowClass:CreateTab(name, icon)
 
 	local page = create("ScrollingFrame", {
 		Name = tab.Name, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
-		ScrollBarThickness = 3, ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 2, ScrollingDirection = Enum.ScrollingDirection.Y,
 		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false, Parent = self._pages,
 	})
 	themed(page, { ScrollBarImageColor3 = "SubText" })
-	create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
-	padding(page, 4, 24, 24, 24)
+	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
+	padding(page, 2, 16, 16, 16)
 	tab._page = page
 
 	-- Full-width button: icon sits in the collapsed strip, the name fades in
 	-- to its right when the sidebar opens.
 	local button = create("TextButton", {
-		Name = tab.Name, Size = UDim2.new(1, -24, 0, 40), Position = UDim2.fromOffset(12, (index - 1) * 48),
+		Name = tab.Name, Size = UDim2.new(1, -20, 0, 38), Position = UDim2.fromOffset(10, (index - 1) * 44),
 		BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 6, Parent = self._tabList,
 	})
 	tab._button = button
 	local image, dots
 	if isAssetIcon(icon) then
 		image = create("ImageLabel", {
-			Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 24, 0.5, 0),
+			Size = UDim2.fromOffset(18, 18), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 22, 0.5, 0),
 			BackgroundTransparency = 1, Image = assetUrl(icon), ZIndex = 7, Parent = button,
 		})
 	else
-		dots = DotText.new(button, { Text = string.sub(tab.Name, 1, 1), Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 24, 0.5, 0), ZIndex = 7 })
+		dots = DotText.new(button, { Text = string.sub(tab.Name, 1, 1), Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 22, 0.5, 0), ZIndex = 7 })
 	end
 	local nameL = label(button, tab.Name, 14, FONT_UI, {
-		Position = UDim2.fromOffset(50, 0), Size = UDim2.new(1, -58, 1, 0), ZIndex = 7,
+		Position = UDim2.fromOffset(44, 0), Size = UDim2.new(1, -52, 1, 0), ZIndex = 7,
 		TextTransparency = self._sideOpen and 0 or 1,
 	})
 	table.insert(self._tabLabels, nameL)
@@ -1823,9 +2033,18 @@ function WindowClass:CreateTab(name, icon)
 		nameL.FontFace = active and FONT_BOLD or FONT_UI
 	end
 	paint(tab._paintButton)
-	self._tabList.CanvasSize = UDim2.fromOffset(0, index * 48)
+	self._tabList.CanvasSize = UDim2.fromOffset(0, index * 44)
+	round(button, UDim.new(0, 12))
 	if not UserInputService.TouchEnabled then
-		self._maid:Give(button.MouseEnter:Connect(self._sideHoverIn))
+		self._maid:Give(button.MouseEnter:Connect(function()
+			self._sideHoverIn()
+			if self._current ~= tab then
+				Anim.to(button, { BackgroundTransparency = Theme.FieldTransparency, BackgroundColor3 = Theme.Field }, 0.12)
+			end
+		end))
+		self._maid:Give(button.MouseLeave:Connect(function()
+			Anim.to(button, { BackgroundTransparency = 1 }, 0.2)
+		end))
 	end
 	self._maid:Give(button.Activated:Connect(function()
 		self:_select(tab)
@@ -1895,7 +2114,22 @@ function Tab:_register(el, row, searchText)
 			Dotframe.Flags[el.Flag] = nil
 		end
 	end
-	self:_refresh()
+	self:_queueRefresh()
+end
+
+-- Building a tab adds many rows in one go: refresh once, a frame later.
+local defer = task.defer or function(f)
+	task.delay(0, f)
+end
+function Tab:_queueRefresh()
+	if self._refreshQueued then
+		return
+	end
+	self._refreshQueued = true
+	defer(function()
+		self._refreshQueued = false
+		self:_refresh()
+	end)
 end
 
 -- Applies search text, collapsed sections and SetVisible to every row.
@@ -1936,14 +2170,17 @@ end
 function Tab:CreateSection(name)
 	local section = { Type = "Section", Name = name, _items = {}, _collapsed = false }
 	local row = create("TextButton", {
-		Name = "Section", Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, Text = "",
+		Name = "Section", Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "",
 		AutoButtonColor = false, LayoutOrder = self:_nextOrder(), Parent = self._page,
 	})
-	local text = label(row, string.upper(name or ""), 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(8, 14), Size = UDim2.new(1, -40, 1, -14) })
-	local sign = label(row, "-", 14, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 14), Size = UDim2.new(0, 20, 1, -14), TextXAlignment = Enum.TextXAlignment.Right })
+	local text = label(row, string.upper(name or ""), 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(20, 8), Size = UDim2.new(1, -48, 1, -8) })
+	local mark = create("Frame", { Size = UDim2.fromOffset(5, 5), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0, 19), BorderSizePixel = 0, Parent = row })
+	round(mark)
+	local sign = label(row, "-", 14, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 8), Size = UDim2.new(0, 20, 1, -8), TextXAlignment = Enum.TextXAlignment.Right })
 	paint(function()
 		text.TextColor3 = Theme.SubText
 		sign.TextColor3 = Theme.SubText
+		mark.BackgroundColor3 = Theme.Accent
 	end)
 	local tab = self
 	self._section = section
@@ -1951,6 +2188,7 @@ function Tab:CreateSection(name)
 	self._window._maid:Give(row.Activated:Connect(function()
 		section._collapsed = not section._collapsed
 		sign.Text = section._collapsed and "+" or "-"
+		Anim.to(mark, { BackgroundTransparency = section._collapsed and 0.6 or 0 }, 0.2)
 		tab:_refresh()
 	end))
 	function section:Set(newName)
@@ -1974,7 +2212,7 @@ end
 
 function Tab:CreateLabel(text, icon, color, ignoreTheme)
 	local lbl = { Type = "Label", Text = text }
-	local row = self:_row(48, "Label")
+	local row = self:_row(42, "Label")
 	local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 18, 0.5, 0), BorderSizePixel = 0, Parent = row })
 	round(dot)
 	local img
@@ -2013,7 +2251,7 @@ function Tab:CreateParagraph(s)
 	s.Type = "Paragraph"
 	local row = self:_row(0, "Paragraph")
 	row.AutomaticSize = Enum.AutomaticSize.Y
-	padding(row, 16, 18, 16, 18)
+	padding(row, 12, 16, 12, 16)
 	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
 	local titleL = label(row, s.Title or "", 14, FONT_BOLD, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1 })
 	local body = label(row, s.Content or "", 13, FONT_UI, {
@@ -2040,10 +2278,10 @@ function Tab:CreateButton(s)
 	if s.Style == "Hold" then
 		return self:_holdTile(s)
 	end
-	local row = self:_row(52, "Button")
+	local row = self:_row(46, "Button")
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -60, 1, 0) })
-	local pill = create("Frame", { Size = UDim2.fromOffset(32, 32), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), BorderSizePixel = 0, Parent = row })
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -60, 1, 0) })
+	local pill = create("Frame", { Size = UDim2.fromOffset(30, 30), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), BorderSizePixel = 0, Parent = row })
 	round(pill)
 	local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, Parent = pill })
 	round(dot)
@@ -2055,8 +2293,17 @@ function Tab:CreateButton(s)
 	end)
 	self:_hover(row, hit)
 	self:_register(s, row, s.Name)
+	row.ClipsDescendants = true
+	local lastPress
+	self._window._maid:Give(hit.InputBegan:Connect(function(input)
+		if isPress(input) then
+			lastPress = input.Position
+		end
+	end))
 	self._window._maid:Give(hit.Activated:Connect(function()
 		press(row)
+		ripple(row, lastPress, self._window._mainScale.Scale, Theme.Text)
+		lastPress = nil
 		dot.Size = UDim2.fromOffset(14, 14)
 		Anim.spring(dot, { Size = UDim2.fromOffset(8, 8) }, 0.4)
 		safeCall(s.Callback)
@@ -2087,9 +2334,9 @@ function Tab:CreateToggle(s)
 	if s.Style == "Tile" then
 		return self:_toggleTile(s)
 	end
-	local row = self:_row(52, "Toggle")
+	local row = self:_row(46, "Toggle")
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -80, 1, 0) })
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -80, 1, 0) })
 	local track = create("Frame", { Size = UDim2.fromOffset(46, 28), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), BorderSizePixel = 0, Parent = row })
 	round(track)
 	local knob = create("Frame", { Size = UDim2.fromOffset(22, 22), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), BorderSizePixel = 0, Parent = track })
@@ -2102,7 +2349,7 @@ function Tab:CreateToggle(s)
 			BackgroundColor3 = on and Theme.Accent or Theme.Track,
 			BackgroundTransparency = on and 0 or Theme.TrackTransparency,
 		}, 0.25)
-		Anim.to(knob, { BackgroundColor3 = on and Theme.KnobOn or Theme.Knob }, 0.25)
+		Anim.to(knob, { BackgroundColor3 = on and Theme.KnobOn or Theme.Knob, Size = UDim2.fromOffset(22, 22) }, 0.25)
 		Anim.spring(knob, { Position = UDim2.new(0, on and 21 or 3, 0.5, 0) }, 0.4)
 	end
 	paint(s._paint)
@@ -2117,6 +2364,17 @@ function Tab:CreateToggle(s)
 		s._changed:Fire(s.CurrentValue)
 		queueSave()
 	end
+	-- iOS-style: the knob stretches while pressed.
+	self._window._maid:Give(hit.InputBegan:Connect(function(input)
+		if isPress(input) then
+			Anim.to(knob, { Size = UDim2.fromOffset(28, 22), Position = UDim2.new(0, s.CurrentValue and 15 or 3, 0.5, 0) }, 0.12)
+		end
+	end))
+	self._window._maid:Give(hit.MouseLeave:Connect(function()
+		if knob.Size.X.Offset > 22 then
+			s._paint()
+		end
+	end))
 	self._window._maid:Give(hit.Activated:Connect(function()
 		press(row)
 		s:Set(not s.CurrentValue)
@@ -2148,10 +2406,10 @@ function Tab:CreateSlider(s)
 		return self:_sliderTile(s, snap, decimals)
 	end
 
-	local row = self:_row(74, "Slider")
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 12), Size = UDim2.new(1, -160, 0, 22) })
-	local value = label(row, "", 13, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -18, 0, 12), Size = UDim2.new(0, 130, 0, 22), TextXAlignment = Enum.TextXAlignment.Right })
-	local hit = create("TextButton", { Position = UDim2.new(0, 8, 0, 38), Size = UDim2.new(1, -16, 0, 30), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local row = self:_row(62, "Slider")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 8), Size = UDim2.new(1, -160, 0, 22) })
+	local value = label(row, "", 13, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 8), Size = UDim2.new(0, 130, 0, 22), TextXAlignment = Enum.TextXAlignment.Right })
+	local hit = create("TextButton", { Position = UDim2.new(0, 6, 0, 30), Size = UDim2.new(1, -12, 0, 28), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
 	local track = create("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0), Size = UDim2.new(1, -20, 0, 6), BorderSizePixel = 0, Parent = hit })
 	round(track)
 	local fill = create("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0, Parent = track })
@@ -2233,10 +2491,10 @@ function Tab:CreateInput(s)
 	s = s or {}
 	s.Type = "Input"
 	s.CurrentValue = s.CurrentValue or ""
-	local row = self:_row(54, "Input")
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -220, 1, 0) })
+	local row = self:_row(48, "Input")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -220, 1, 0) })
 	local box = create("TextBox", {
-		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(200, 34),
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(190, 32),
 		Text = s.CurrentValue, PlaceholderText = s.PlaceholderText or "", ClearTextOnFocus = false,
 		FontFace = FONT_UI, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right,
 		TextTruncate = Enum.TextTruncate.AtEnd, BorderSizePixel = 0, Parent = row,
@@ -2291,11 +2549,11 @@ function Tab:CreateDropdown(s)
 		s.CurrentOption = { s.CurrentOption[1] }
 	end
 
-	local HEAD, ITEM, MAXSHOW = 52, 36, 6
+	local HEAD, ITEM, MAXSHOW = 46, 32, 6
 	local row = self:_row(HEAD, "Dropdown")
 	row.ClipsDescendants = true
 	local head = create("TextButton", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(0.5, -14, 1, 0) })
+	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(0.5, -14, 1, 0) })
 	local current = label(head, "", 13, FONT_UI, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -36, 0, 0), Size = UDim2.new(0.5, -36, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
 	local sign = label(head, "+", 15, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 0), Size = UDim2.new(0, 20, 1, 0), TextXAlignment = Enum.TextXAlignment.Center })
 	local list = create("ScrollingFrame", {
@@ -2471,7 +2729,7 @@ end
 
 local function keyChip(parent, props)
 	local chip = create("TextButton", {
-		Size = UDim2.fromOffset(0, 32), AutomaticSize = Enum.AutomaticSize.X, Text = "",
+		Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, Text = "",
 		FontFace = FONT_MONO_BOLD, TextSize = 12, AutoButtonColor = false, BorderSizePixel = 0, Parent = parent,
 	})
 	local minWidth = props.MinWidth or 60
@@ -2508,8 +2766,8 @@ end
 function Tab:CreateKeybind(s)
 	s = s or {}
 	keybindCore(s)
-	local row = self:_row(52, "Keybind")
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -130, 1, 0) })
+	local row = self:_row(46, "Keybind")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -130, 1, 0) })
 	local chip, paintChip = keyChip(row, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0) })
 	function s._paint()
 		name.TextColor3 = Theme.Text
@@ -2529,11 +2787,11 @@ function Tab:CreateColorPicker(s)
 	s.Type = "ColorPicker"
 	s.Color = s.Color or Color3.fromRGB(255, 255, 255)
 	local h, sat, val = s.Color:ToHSV()
-	local HEAD, BODY = 52, 136
+	local HEAD, BODY = 46, 130
 	local row = self:_row(HEAD, "ColorPicker")
 	row.ClipsDescendants = true
 	local head = create("TextButton", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
-	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -150, 1, 0) })
+	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -150, 1, 0) })
 	local hexText = label(head, "", 12, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -62, 0, 0), Size = UDim2.fromOffset(80, HEAD), TextXAlignment = Enum.TextXAlignment.Right })
 	local swatch = create("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(40, 24), BorderSizePixel = 0, Parent = head })
 	round(swatch, UDim.new(0, 8))
@@ -2664,7 +2922,7 @@ end
 -- grid; any normal row in between starts a new one.
 --------------------------------------------------------------------------------
 
-local TILE_H, TILE_GAP = 116, 10
+local TILE_H, TILE_GAP = 104, 8
 
 local function scaleOf(inst)
 	return inst:FindFirstChild("PressScale") or create("UIScale", { Name = "PressScale", Parent = inst })
@@ -2672,7 +2930,7 @@ end
 
 local function tileCaption(tile, text)
 	local l = label(tile, string.upper(text or ""), 11, FONT_MONO_BOLD, {
-		Position = UDim2.fromOffset(16, 12), Size = UDim2.new(1, -32, 0, 16), ZIndex = 2,
+		Position = UDim2.fromOffset(14, 11), Size = UDim2.new(1, -28, 0, 16), ZIndex = 2,
 	})
 	return l
 end
@@ -2811,16 +3069,16 @@ function Tab:_toggleTile(s)
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 4, Parent = tile })
 	local image, glyph
 	if isAssetIcon(s.Icon) then
-		image = create("ImageLabel", { Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, Image = assetUrl(s.Icon), ZIndex = 2, Parent = tile })
+		image = create("ImageLabel", { Size = UDim2.fromOffset(20, 20), Position = UDim2.fromOffset(14, 14), BackgroundTransparency = 1, Image = assetUrl(s.Icon), ZIndex = 2, Parent = tile })
 	else
-		glyph = DotText.new(tile, { Text = string.sub(s.Name or "?", 1, 1), Dot = 3, Gap = 1, Position = UDim2.fromOffset(16, 16), ZIndex = 2 })
+		glyph = DotText.new(tile, { Text = string.sub(s.Name or "?", 1, 1), Dot = 3, Gap = 1, Position = UDim2.fromOffset(14, 14), ZIndex = 2 })
 	end
-	local track = create("Frame", { Size = UDim2.fromOffset(32, 18), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 16), BorderSizePixel = 0, ZIndex = 2, Parent = tile })
+	local track = create("Frame", { Size = UDim2.fromOffset(32, 18), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 14), BorderSizePixel = 0, ZIndex = 2, Parent = tile })
 	round(track)
 	local knob = create("Frame", { Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), BorderSizePixel = 0, ZIndex = 3, Parent = track })
 	round(knob)
-	local name = label(tile, s.Name, 14, FONT_BOLD, { Position = UDim2.new(0, 16, 1, -48), Size = UDim2.new(1, -32, 0, 18), ZIndex = 2 })
-	local state = label(tile, "", 11, FONT_MONO_BOLD, { Position = UDim2.new(0, 16, 1, -28), Size = UDim2.new(1, -32, 0, 14), ZIndex = 2 })
+	local name = label(tile, s.Name, 14, FONT_BOLD, { Position = UDim2.new(0, 14, 1, -42), Size = UDim2.new(1, -28, 0, 18), ZIndex = 2 })
+	local state = label(tile, "", 11, FONT_MONO_BOLD, { Position = UDim2.new(0, 14, 1, -24), Size = UDim2.new(1, -28, 0, 14), ZIndex = 2 })
 
 	function s._paint()
 		local on = s.CurrentValue
@@ -2884,9 +3142,9 @@ function Tab:_sliderTile(s, snap, decimals)
 	local show, fromPosition, caption, number, suffix
 
 	if dial then
-		local COUNT, RADIUS = 26, 35
+		local COUNT, RADIUS = 26, 33
 		local ring = create("Frame", {
-			Size = UDim2.fromOffset(80, 80), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 50),
+			Size = UDim2.fromOffset(76, 76), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 46),
 			BackgroundTransparency = 1, ZIndex = 2, Parent = tile,
 		})
 		for k = 1, COUNT do
@@ -2902,7 +3160,7 @@ function Tab:_sliderTile(s, snap, decimals)
 		-- Small dots so three digits fit inside the ring.
 		number = DotText.new(ring, { Text = "", Dot = 2, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 2 })
 		caption = label(tile, string.upper(s.Name or ""), 11, FONT_MONO_BOLD, {
-			Position = UDim2.new(0, 10, 1, -22), Size = UDim2.new(1, -20, 0, 14),
+			Position = UDim2.new(0, 10, 1, -20), Size = UDim2.new(1, -20, 0, 14),
 			TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 2,
 		})
 		show = function()
@@ -2933,12 +3191,12 @@ function Tab:_sliderTile(s, snap, decimals)
 	else
 		local COLS, MAXDOTS, SIZE, STEP = 12, 8, 7, 11
 		caption = tileCaption(tile, s.Name)
-		number = DotText.new(tile, { Text = "", Dot = 6, Gap = 2, Position = UDim2.fromOffset(16, 36), ZIndex = 2 })
+		number = DotText.new(tile, { Text = "", Dot = 6, Gap = 2, Position = UDim2.fromOffset(14, 30), ZIndex = 2 })
 		suffix = label(tile, s.Suffix and string.upper(s.Suffix) or "", 11, FONT_MONO_BOLD, {
-			Position = UDim2.fromOffset(16, 76), Size = UDim2.fromOffset(120, 14), ZIndex = 2,
+			Position = UDim2.fromOffset(14, 70), Size = UDim2.fromOffset(120, 14), ZIndex = 2,
 		})
 		local area = create("Frame", {
-			AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 16, 1, -16), Size = UDim2.new(1, -32, 0, MAXDOTS * STEP - (STEP - SIZE)),
+			AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 14, 1, -14), Size = UDim2.new(1, -28, 0, MAXDOTS * STEP - (STEP - SIZE)),
 			BackgroundTransparency = 1, ZIndex = 2, Parent = tile,
 		})
 		for i = 1, COLS do
@@ -2973,7 +3231,7 @@ function Tab:_sliderTile(s, snap, decimals)
 			end
 			number:SetText(fmt(s.CurrentValue))
 			number:SetColor(Theme.Text)
-			suffix.Position = UDim2.fromOffset(16 + number.Width + 8, 36 + number.Frame.Size.Y.Offset - 13)
+			suffix.Position = UDim2.fromOffset(14 + number.Width + 8, 30 + number.Frame.Size.Y.Offset - 13)
 		end
 		fromPosition = function(pos)
 			return math.clamp((pos.X - area.AbsolutePosition.X) / math.max(1, area.AbsoluteSize.X), 0, 1)
@@ -3045,7 +3303,7 @@ function Tab:_holdTile(s)
 	})
 	round(fill, UDim.new(0, 20))
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 4, Parent = tile })
-	local ring = create("Frame", { Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, ZIndex = 2, Parent = tile })
+	local ring = create("Frame", { Size = UDim2.fromOffset(20, 20), Position = UDim2.fromOffset(14, 14), BackgroundTransparency = 1, ZIndex = 2, Parent = tile })
 	local ringStroke, core, image
 	if isAssetIcon(s.Icon) then
 		image = create("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = assetUrl(s.Icon), ZIndex = 2, Parent = ring })
@@ -3055,8 +3313,8 @@ function Tab:_holdTile(s)
 		core = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, ZIndex = 2, Parent = ring })
 		round(core)
 	end
-	local name = label(tile, s.Name, 14, FONT_BOLD, { Position = UDim2.new(0, 16, 1, -48), Size = UDim2.new(1, -32, 0, 18), ZIndex = 2 })
-	local hint = label(tile, "", 11, FONT_MONO_BOLD, { Position = UDim2.new(0, 16, 1, -28), Size = UDim2.new(1, -32, 0, 14), ZIndex = 2 })
+	local name = label(tile, s.Name, 14, FONT_BOLD, { Position = UDim2.new(0, 14, 1, -42), Size = UDim2.new(1, -28, 0, 18), ZIndex = 2 })
+	local hint = label(tile, "", 11, FONT_MONO_BOLD, { Position = UDim2.new(0, 14, 1, -24), Size = UDim2.new(1, -28, 0, 14), ZIndex = 2 })
 	local idleHint = "HOLD " .. string.format("%.1f", holdTime) .. "S"
 	hint.Text = idleHint
 	paint(function()
@@ -3133,7 +3391,7 @@ function Tab:CreateKeybindTile(t)
 	t.Type = "KeybindTile"
 	local list = t.Keybinds or {}
 	t.Keybinds = list
-	local rowH = 34
+	local rowH = 30
 	local tile, entry = self:_tile("Keybinds", t.Span, { 2, #list <= 2 and 1 or 2 })
 	local caption = tileCaption(tile, t.Name or "Keybinds")
 	local searchText = t.Name or ""
@@ -3148,14 +3406,14 @@ function Tab:CreateKeybindTile(t)
 			Dotframe.Flags[k.Flag] = k
 		end
 		searchText = searchText .. " " .. (k.Name or "")
-		local y = 38 + (i - 1) * rowH
+		local y = 34 + (i - 1) * rowH
 		local chip, paintChip = keyChip(tile, {
-			Position = UDim2.fromOffset(16, y), Size = UDim2.fromOffset(68, 28), AutomaticSize = Enum.AutomaticSize.None,
-			ZIndex = 3, MinWidth = 68, Pad = 6, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd,
+			Position = UDim2.fromOffset(14, y), Size = UDim2.fromOffset(64, 26), AutomaticSize = Enum.AutomaticSize.None,
+			ZIndex = 3, MinWidth = 64, Pad = 6, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd,
 		})
-		local name = label(tile, k.Name, 13, FONT_UI, { Position = UDim2.fromOffset(96, y), Size = UDim2.new(1, -164, 0, 28), ZIndex = 2 })
+		local name = label(tile, k.Name, 13, FONT_UI, { Position = UDim2.fromOffset(88, y), Size = UDim2.new(1, -150, 0, 26), ZIndex = 2 })
 		local mode = label(tile, k.HoldToInteract and "HOLD" or "PRESS", 10, FONT_MONO_BOLD, {
-			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, y), Size = UDim2.fromOffset(50, 28),
+			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, y), Size = UDim2.fromOffset(50, 26),
 			TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 2,
 		})
 		function k._paint()
@@ -3207,13 +3465,13 @@ function Tab:CreateStat(s)
 	s.Type = "Stat"
 	local tile, entry = self:_tile("Stat", s.Span, { 1, 1 })
 	local caption = tileCaption(tile, s.Name)
-	local number = DotText.new(tile, { Text = "--", Dot = 4, Gap = 1, Position = UDim2.fromOffset(16, 34), ZIndex = 2 })
-	local suffix = label(tile, s.Suffix and string.upper(s.Suffix) or "", 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(16, 54), Size = UDim2.fromOffset(80, 14), ZIndex = 2 })
+	local number = DotText.new(tile, { Text = "--", Dot = 3, Gap = 1, Position = UDim2.fromOffset(14, 30), ZIndex = 2 })
+	local suffix = label(tile, s.Suffix and string.upper(s.Suffix) or "", 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(14, 44), Size = UDim2.fromOffset(80, 14), ZIndex = 2 })
 	local BARS = 12
 	local bars, history = {}, {}
 	if s.Style ~= "Number" then
 		local area = create("Frame", {
-			AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 16, 1, -14), Size = UDim2.new(1, -32, 0, 30),
+			AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 14, 1, -12), Size = UDim2.new(1, -28, 0, 26),
 			BackgroundTransparency = 1, ZIndex = 2, Parent = tile,
 		})
 		for i = 1, BARS do
@@ -3231,14 +3489,14 @@ function Tab:CreateStat(s)
 			local text = s.Decimals and string.format("%." .. s.Decimals .. "f", v) or tostring(math.floor(v + 0.5))
 			number:SetText(text)
 		end
-		suffix.Position = UDim2.fromOffset(16 + number.Width + 6, 34 + number.Frame.Size.Y.Offset - 13)
+		suffix.Position = UDim2.fromOffset(14 + number.Width + 6, 30 + number.Frame.Size.Y.Offset - 13)
 		local top = tonumber(s.Max) or 0
 		for _, h in ipairs(history) do
 			top = math.max(top, h * 1.3)
 		end
 		for i, bar in ipairs(bars) do
 			local h = history[#history - BARS + i]
-			local height = (h and top > 0) and math.max(3, h / top * 30) or 3
+			local height = (h and top > 0) and math.max(3, h / top * 26) or 3
 			Anim.to(bar, { Size = UDim2.new(1 / BARS, -3, 0, height) }, 0.35)
 			bar.BackgroundColor3 = i == BARS and Theme.Accent or Theme.Text
 			bar.BackgroundTransparency = i == BARS and 0 or (h and 0.55 or 0.85)
@@ -3343,6 +3601,12 @@ function Dotframe:Notify(s)
 		Size = UDim2.fromOffset(0, 40),
 	})
 	local dismiss = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 5, Parent = island })
+	-- Time left, as a thin line that runs out along the bottom.
+	local timer = create("Frame", {
+		AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 18, 1, -4), Size = UDim2.new(1, -36, 0, 2),
+		BackgroundColor3 = Theme.Accent, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 4, Parent = island,
+	})
+	round(timer)
 
 	task.spawn(function()
 		-- Fit the whole message: one pill line when it's short, otherwise a
@@ -3350,18 +3614,23 @@ function Dotframe:Notify(s)
 		local titleW = measureText(titleText, FONT_MONO_BOLD, 13, 1000)
 		local bodyW = content ~= "" and measureText(content, FONT_UI, 13, 1000) or 0
 		local width, height
+		local room = win._notifyHolder.AbsoluteSize.X
+		if room <= 0 or room > 460 then
+			room = 460
+		end
+		local cardW = math.min(NOTIFY_CARD_W, room)
 		local pillW = 38 + titleW + (bodyW > 0 and (10 + bodyW) or 0) + 18
-		if pillW <= NOTIFY_PILL_MAX then
+		if pillW <= math.min(NOTIFY_PILL_MAX, room) then
 			width, height = math.ceil(pillW), 40
 			titleL.Size = UDim2.fromOffset(titleW + 2, 40)
 			body.Position = UDim2.fromOffset(38 + titleW + 10, 0)
 			body.Size = UDim2.fromOffset(bodyW + 4, 40)
 		else
-			local inner = NOTIFY_CARD_W - 36
+			local inner = cardW - 36
 			local _, bodyH = measureText(content, FONT_UI, 13, inner)
-			width = NOTIFY_CARD_W
+			width = cardW
 			height = math.ceil(40 + bodyH + 14)
-			titleL.Size = UDim2.fromOffset(NOTIFY_CARD_W - 56, 40)
+			titleL.Size = UDim2.fromOffset(cardW - 56, 40)
 			body.TextWrapped = true
 			body.TextYAlignment = Enum.TextYAlignment.Top
 			body.Position = UDim2.fromOffset(18, 38)
@@ -3383,6 +3652,7 @@ function Dotframe:Notify(s)
 			closed = true
 			Anim.to(titleL, { TextTransparency = 1 }, 0.15)
 			Anim.to(body, { TextTransparency = 1 }, 0.15)
+			Anim.to(timer, { BackgroundTransparency = 1 }, 0.15)
 			Anim.to(island, { Size = UDim2.fromOffset(40, 40) }, 0.35)
 			task.wait(Anim.Reduce and 0 or 0.35)
 			Anim.to(island, { BackgroundTransparency = 1 }, 0.2)
@@ -3392,7 +3662,10 @@ function Dotframe:Notify(s)
 		end
 		dismiss.Activated:Connect(close)
 		-- Longer messages stay up longer unless a Duration is given.
-		task.wait(s.Duration or math.clamp(3 + #content / 20, 4, 12))
+		local duration = s.Duration or math.clamp(3 + #content / 20, 4, 12)
+		Anim.to(timer, { BackgroundTransparency = 0.35 }, 0.3)
+		TweenService:Create(timer, TweenInfo.new(duration, Enum.EasingStyle.Linear), { Size = UDim2.new(0, 0, 0, 2) }):Play()
+		task.wait(duration)
 		close()
 	end)
 end
@@ -3642,6 +3915,421 @@ function Dotframe:SetWidgetsVisible(visible)
 end
 
 --------------------------------------------------------------------------------
+-- Mobile buttons: on-screen buttons that run a keybind, toggle or button.
+-- Made from code with Dotframe:CreateMobileButton, or by players in the tab
+-- from Window:CreateMobileTab (those are saved with the config).
+--------------------------------------------------------------------------------
+
+local Mobile = { Buttons = {}, Editing = false, Size = 58, Opacity = 0.3, Visible = true }
+Dotframe.MobileButtons = Mobile.Buttons
+
+-- Every element a button can run, keyed by Flag (or "Tab/Name").
+local function mobileTargets()
+	local list, byKey = {}, {}
+	if not Window then
+		return list, byKey
+	end
+	local function add(tab, el)
+		local kind = el.Type
+		if kind ~= "Keybind" and kind ~= "Toggle" and kind ~= "Button" then
+			return
+		end
+		if el.Flag and string.sub(el.Flag, 1, 9) == "Dotframe_" then
+			return
+		end
+		local key = el.Flag or (tab.Name .. "/" .. tostring(el.Name))
+		if byKey[key] then
+			return
+		end
+		local entry = { Key = key, Element = el, Label = tostring(el.Name) .. " · " .. string.lower(kind) }
+		byKey[key] = entry
+		table.insert(list, entry)
+	end
+	for _, tab in ipairs(Window._tabs) do
+		if not tab._internal then
+			for _, el in ipairs(tab._elements) do
+				if el.Type == "KeybindTile" then
+					for _, k in ipairs(el.Keybinds) do
+						add(tab, k)
+					end
+				else
+					add(tab, el)
+				end
+			end
+		end
+	end
+	return list, byKey
+end
+Dotframe.GetMobileTargets = function()
+	return (mobileTargets())
+end
+
+local MobileButton = {}
+MobileButton.__index = MobileButton
+
+-- Dotframe:CreateMobileButton({ Target = element or key, Name, Icon, Callback, HoldToInteract, Position = UDim2, Saved })
+function Dotframe:CreateMobileButton(opts)
+	assert(Window, "[Dotframe] Create a window first.")
+	opts = opts or {}
+	local win = Window
+	local el = opts.Target
+	if type(el) == "string" then
+		local _, byKey = mobileTargets()
+		el = byKey[el] and byKey[el].Element
+	end
+	local self = setmetatable({ Element = el, Options = opts, Alive = true }, MobileButton)
+	local text = opts.Name or (el and el.Name) or "BTN"
+	self.Label = text
+
+	local size = Mobile.Size
+	local pos = opts.Position
+	if type(pos) == "table" and pos.X and type(pos.X) == "number" then
+		pos = UDim2.fromScale(pos.X, pos.Y)
+	end
+	local btn = create("TextButton", {
+		Name = "MobileButton", Size = UDim2.fromOffset(size, size), AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = pos or UDim2.fromScale(0.85, 0.6), Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+		Visible = Mobile.Visible, ZIndex = 20, Parent = win._widgetGui,
+	})
+	round(btn)
+	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1.5, Parent = btn })
+	local scale = create("UIScale", { Parent = btn })
+	local image
+	local iconUrl = resolveIcon(opts.Icon)
+	if iconUrl then
+		image = create("ImageLabel", {
+			Size = UDim2.fromScale(0.4, 0.4), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.42),
+			BackgroundTransparency = 1, Image = iconUrl, ZIndex = 21, Parent = btn,
+		})
+	end
+	local labelL = label(btn, string.upper(text), 11, FONT_MONO_BOLD, {
+		Size = UDim2.new(1, -8, image and 0.3 or 1, 0), AnchorPoint = Vector2.new(0.5, image and 1 or 0.5),
+		Position = UDim2.new(0.5, 0, image and 0.9 or 0.5, 0), TextXAlignment = Enum.TextXAlignment.Center,
+		TextWrapped = true, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 21,
+	})
+	-- Delete badge, shown while editing the layout.
+	local badge = create("TextButton", {
+		Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -6, 0, 6),
+		Text = "×", FontFace = FONT_BOLD, TextSize = 16, AutoButtonColor = false, BorderSizePixel = 0,
+		Visible = false, ZIndex = 23, Parent = btn,
+	})
+	round(badge)
+	self.Button, self._stroke, self._scale, self._badge = btn, stroke, scale, badge
+
+	local pressed = false
+	function self._paint()
+		if not self.Alive then
+			return
+		end
+		local on = el and el.Type == "Toggle" and el.CurrentValue
+		local active = on or pressed
+		btn.BackgroundColor3 = active and Theme.Accent or Theme.Island
+		btn.BackgroundTransparency = active and 0.05 or Mobile.Opacity
+		stroke.Color = Mobile.Editing and Theme.Accent or Color3.new(1, 1, 1)
+		stroke.Transparency = Mobile.Editing and 0 or 0.8
+		labelL.TextColor3 = Color3.new(1, 1, 1)
+		if image then
+			image.ImageColor3 = Color3.new(1, 1, 1)
+		end
+		badge.BackgroundColor3 = Theme.Accent
+		badge.TextColor3 = Color3.new(1, 1, 1)
+		badge.Visible = Mobile.Editing and opts.Saved == true
+	end
+	paint(self._paint)
+	if el and el._changed then
+		self._conn = el._changed:Connect(function()
+			if self.Alive then
+				self._paint()
+			end
+		end)
+	end
+
+	local function run(down)
+		if opts.Callback then
+			if opts.HoldToInteract then
+				safeCall(opts.Callback, down)
+			elseif down then
+				safeCall(opts.Callback)
+			end
+			return
+		end
+		if not el then
+			return
+		end
+		if el.Type == "Keybind" then
+			if el.HoldToInteract or down then
+				el:_fire(down)
+			end
+		elseif down then
+			if el.Type == "Toggle" then
+				el:Set(not el.CurrentValue)
+			elseif el.Type == "Button" then
+				safeCall(el.Callback)
+			end
+		end
+	end
+
+	local maid = win._maid
+	maid:Give(btn.InputBegan:Connect(function(input)
+		if not isPress(input) or Mobile.Editing then
+			return
+		end
+		pressed = true
+		self._paint()
+		Anim.to(scale, { Scale = 0.88 }, 0.08)
+		run(true)
+		local endConn
+		endConn = UserInputService.InputEnded:Connect(function(ended)
+			if ended.UserInputType == input.UserInputType then
+				endConn:Disconnect()
+				pressed = false
+				self._paint()
+				Anim.spring(scale, { Scale = 1 }, 0.35)
+				run(false)
+			end
+		end)
+	end))
+	attachDrag(btn, btn, {
+		Maid = maid, Keep = 24,
+		CanStart = function()
+			return Mobile.Editing
+		end,
+		OnEnd = function()
+			local view = win._widgetGui.AbsoluteSize
+			if view.X > 0 then
+				local p, s = btn.AbsolutePosition, btn.AbsoluteSize
+				btn.Position = UDim2.fromScale((p.X + s.X / 2) / view.X, (p.Y + s.Y / 2) / view.Y)
+			end
+			if opts.Saved then
+				Mobile.Save()
+			end
+		end,
+	})
+	maid:Give(badge.Activated:Connect(function()
+		self:Destroy()
+		Mobile.Save()
+	end))
+	table.insert(Mobile.Buttons, self)
+	return self
+end
+
+function MobileButton:SetLabel(text)
+	self.Label = text
+	for _, child in ipairs(self.Button:GetChildren()) do
+		if child:IsA("TextLabel") then
+			child.Text = string.upper(text)
+		end
+	end
+end
+
+function MobileButton:_resize()
+	self.Button.Size = UDim2.fromOffset(Mobile.Size, Mobile.Size)
+	self._paint()
+end
+
+function MobileButton:Destroy()
+	if not self.Alive then
+		return
+	end
+	self.Alive = false
+	if self._conn then
+		self._conn:Disconnect()
+	end
+	self.Button:Destroy()
+	local i = table.find(Mobile.Buttons, self)
+	if i then
+		table.remove(Mobile.Buttons, i)
+	end
+end
+
+local function repaintMobile()
+	for _, b in ipairs(Mobile.Buttons) do
+		b:_resize()
+		b.Button.Visible = Mobile.Visible or Mobile.Editing
+	end
+end
+
+-- Saved buttons live in one flag, so they load and save with the config.
+local MobileStore = { Type = "MobileButtons", CurrentValue = {} }
+function Mobile.Save()
+	local list = {}
+	local view = Window and Window._widgetGui.AbsoluteSize
+	for _, b in ipairs(Mobile.Buttons) do
+		if b.Options.Saved then
+			local p = b.Button.Position
+			table.insert(list, { Target = b.Options.Key, Label = b.Label, X = p.X.Scale, Y = p.Y.Scale })
+		end
+	end
+	MobileStore.CurrentValue = list
+	queueSave()
+end
+function MobileStore:Set(list)
+	for i = #Mobile.Buttons, 1, -1 do
+		local b = Mobile.Buttons[i]
+		if b.Options.Saved then
+			b:Destroy()
+		end
+	end
+	local _, byKey = mobileTargets()
+	for _, item in ipairs(type(list) == "table" and list or {}) do
+		local target = byKey[item.Target]
+		if target then
+			Dotframe:CreateMobileButton({
+				Target = target.Element, Key = item.Target, Name = item.Label, Saved = true,
+				Position = UDim2.fromScale(tonumber(item.X) or 0.85, tonumber(item.Y) or 0.6),
+			})
+		end
+	end
+	MobileStore.CurrentValue = type(list) == "table" and list or {}
+end
+
+function Dotframe:SetMobileEditing(on)
+	Mobile.Editing = on and true or false
+	for _, b in ipairs(Mobile.Buttons) do
+		local btn = b.Button
+		if Mobile.Editing then
+			b._wiggle = Anim.loop(btn, { Rotation = 4 }, 0.18)
+			btn.Rotation = -4
+		else
+			if b._wiggle then
+				b._wiggle:Cancel()
+			end
+			btn.Rotation = 0
+		end
+	end
+	repaintMobile()
+	local win = Window
+	if not win then
+		return
+	end
+	-- While editing, the menu steps aside and a Done pill appears.
+	if Mobile.Editing then
+		win._editWasVisible = win.Visible
+		win:SetVisibility(false)
+		if not win._donePill then
+			local pill = create("TextButton", {
+				Name = "DoneEditing", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 12),
+				Size = UDim2.fromOffset(220, 40), Text = "DRAG BUTTONS · TAP TO FINISH", FontFace = FONT_MONO_BOLD, TextSize = 12,
+				AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 30, Parent = win._widgetGui,
+			})
+			round(pill)
+			themed(pill, { BackgroundColor3 = "Accent" })
+			pill.TextColor3 = Color3.new(1, 1, 1)
+			win._donePill = win._maid:Give(pill)
+			win._maid:Give(pill.Activated:Connect(function()
+				Dotframe:SetMobileEditing(false)
+			end))
+		end
+		win._donePill.Visible = true
+	else
+		if win._donePill then
+			win._donePill.Visible = false
+		end
+		if win._editWasVisible then
+			win:SetVisibility(true)
+		end
+		if win._editToggle and win._editToggle.CurrentValue then
+			win._editToggle.CurrentValue = false
+			win._editToggle._paint()
+		end
+	end
+end
+
+-- Window:CreateMobileTab(name, icon): lets players build their own buttons.
+function WindowClass:CreateMobileTab(name, icon)
+	local tab = self:CreateTab(name or "Mobile", icon or "smartphone")
+	tab._internal = true
+	local targets, selected = {}, nil
+	local function labels()
+		targets = mobileTargets()
+		local out = {}
+		for _, t in ipairs(targets) do
+			table.insert(out, t.Label)
+		end
+		return out
+	end
+
+	tab:CreateParagraph({
+		Title = "On-screen buttons",
+		Content = "Pick an action and add a button for it. Turn on Edit layout to drag buttons around; tap × to remove one. Buttons are saved with your config.",
+	})
+	tab:CreateSection("New button")
+	local initial = labels()
+	local action = tab:CreateDropdown({ Name = "Action", Options = initial, CurrentOption = { initial[1] }, MultipleOptions = false, Callback = function(opts)
+		selected = opts[1]
+	end })
+	selected = initial[1]
+	local text = tab:CreateInput({ Name = "Button text", PlaceholderText = "Optional", RemoveTextAfterFocusLost = false })
+	tab:CreateButton({ Name = "Add button", Callback = function()
+		local target
+		for _, t in ipairs(targets) do
+			if t.Label == selected then
+				target = t
+			end
+		end
+		if not target then
+			Dotframe:Notify({ Title = "Mobile", Content = "Pick an action first", Duration = 3 })
+			return
+		end
+		local count = #Mobile.Buttons
+		Dotframe:CreateMobileButton({
+			Target = target.Element, Key = target.Key, Saved = true,
+			Name = (text.CurrentValue ~= "" and text.CurrentValue) or target.Element.Name,
+			Position = UDim2.fromScale(0.86 - (count % 3) * 0.1, 0.72 - math.floor(count / 3) % 3 * 0.15),
+		})
+		Mobile.Save()
+		Dotframe:Notify({ Title = "Button added", Content = "Turn on Edit layout to move it", Duration = 3 })
+	end })
+
+	tab:CreateSection("Layout")
+	self._editToggle = tab:CreateToggle({ Name = "Edit layout", CurrentValue = false, Callback = function(on)
+		if on ~= Mobile.Editing then
+			Dotframe:SetMobileEditing(on)
+		end
+	end })
+	tab:CreateSlider({ Name = "Button size", Range = { 40, 96 }, Increment = 2, Suffix = "px", CurrentValue = Mobile.Size, Flag = "Dotframe_MobileSize", Callback = function(v)
+		Mobile.Size = v
+		repaintMobile()
+	end })
+	tab:CreateSlider({ Name = "Button opacity", Range = { 10, 100 }, Increment = 5, Suffix = "%", CurrentValue = math.floor((1 - Mobile.Opacity) * 100 + 0.5), Flag = "Dotframe_MobileOpacity", Callback = function(v)
+		Mobile.Opacity = 1 - v / 100
+		repaintMobile()
+	end })
+	tab:CreateToggle({ Name = "Show buttons", CurrentValue = true, Flag = "Dotframe_MobileVisible", Callback = function(on)
+		Mobile.Visible = on
+		repaintMobile()
+	end })
+	local armed = false
+	local clear
+	clear = tab:CreateButton({ Name = "Remove all buttons", Callback = function()
+		if not armed then
+			armed = true
+			clear:Set("Tap again to remove all")
+			task.delay(3, function()
+				armed = false
+				clear:Set("Remove all buttons")
+			end)
+			return
+		end
+		armed = false
+		clear:Set("Remove all buttons")
+		MobileStore:Set({})
+		queueSave()
+	end })
+	Dotframe.Flags.Dotframe_MobileButtons = MobileStore
+	-- New elements may have been added since: refresh the list on open.
+	tab._onShow = function()
+		local opts = labels()
+		action:Refresh(opts)
+		if not table.find(opts, selected) then
+			selected = opts[1]
+			action:Set({ selected })
+		end
+	end
+	return tab
+end
+
+--------------------------------------------------------------------------------
 -- Built-in tabs: Configs and Appearance (made from the public elements)
 --------------------------------------------------------------------------------
 
@@ -3758,11 +4446,11 @@ function WindowClass:CreateAppearanceTab(name, icon)
 	tab:CreateDropdown({ Name = "Image fit", Options = { "Crop", "Fit", "Stretch", "Tile" }, CurrentOption = { bg.ScaleType }, MultipleOptions = false, Flag = "Dotframe_BackgroundFit", Callback = function(opts)
 		self:SetBackground(nil, { ScaleType = opts[1] })
 	end })
-	tab:CreateToggle({ Name = "Blur the game behind the menu", CurrentValue = self._blurOn, Flag = "Dotframe_Blur", Callback = function(on)
+	tab:CreateToggle({ Name = "Blur behind the window", CurrentValue = self._blurOn, Flag = "Dotframe_Blur", Callback = function(on)
 		self:SetBlur(on)
 	end })
-	tab:CreateSlider({ Name = "Blur strength", Range = { 4, 40 }, Increment = 2, CurrentValue = self._blurSize, Flag = "Dotframe_BlurSize", Callback = function(v)
-		self:SetBlur(nil, v)
+	tab:CreateSlider({ Name = "Blur strength", Range = { 10, 100 }, Increment = 10, Suffix = "%", CurrentValue = math.floor((self._blurStrength or 1) * 100 + 0.5), Flag = "Dotframe_BlurStrength", Callback = function(v)
+		self:SetBlur(nil, v / 100)
 	end })
 
 	tab:CreateSection("Effects")
@@ -3822,6 +4510,10 @@ function Dotframe:Destroy()
 	Window = nil
 	Dotframe._window = nil
 	Listening = nil
+	for i = #Mobile.Buttons, 1, -1 do
+		Mobile.Buttons[i]:Destroy()
+	end
+	Mobile.Editing = false
 	table.clear(Keybinds)
 	table.clear(Painters)
 	table.clear(Dotframe.Flags)
