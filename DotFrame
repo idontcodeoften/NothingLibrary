@@ -777,6 +777,100 @@ local function keyLabel(name)
 end
 
 --------------------------------------------------------------------------------
+-- Icons: an asset id, an "rbxassetid://" string, or a Lucide name ("house").
+-- A small set of names is built in; load the full pack with Icons = url/table
+-- in CreateWindow, or Dotframe:SetIcons(url or table).
+--------------------------------------------------------------------------------
+
+local Icons = {}
+for name, id in pairs({
+	["house"] = 98755624629571, ["user"] = 81589895647169, ["users"] = 115398113982385,
+	["settings"] = 80758916183665, ["settings-2"] = 135684703553372, ["cog"] = 116544501716299,
+	["palette"] = 86350350950064, ["paintbrush"] = 125572663700289, ["folder"] = 80846616596607,
+	["folder-open"] = 76018996254888, ["save"] = 126116963775616, ["gauge"] = 110273524101447,
+	["zap"] = 130551565616516, ["layout-grid"] = 81344910161871, ["layout-dashboard"] = 139929981863901,
+	["app-window"] = 93142176757189, ["keyboard"] = 121474456068237, ["bell"] = 97392696311902,
+	["info"] = 124560466474914, ["circle-alert"] = 83898160590116, ["triangle-alert"] = 125920361880643,
+	["circle-check"] = 85262178816537, ["check"] = 93898873302694, ["x"] = 110786993356448,
+	["eye"] = 100033680381365, ["eye-off"] = 135928786788378, ["lock"] = 134724289526879,
+	["lock-open"] = 93597915325122, ["search"] = 121018724060431, ["sliders-horizontal"] = 85538382643347,
+	["toggle-right"] = 90411952142550, ["volume-2"] = 89344380902620, ["volume-x"] = 139252359189540,
+	["sun"] = 110150589884127, ["moon"] = 83380517901735, ["camera"] = 79950339943067,
+	["crosshair"] = 134242818164054, ["target"] = 87563802520297, ["sword"] = 124448418211665,
+	["shield"] = 110987169760162, ["heart"] = 116559368303288, ["star"] = 136141469398409,
+	["timer"] = 85473888890506, ["clock"] = 121808839832144, ["activity"] = 94212016861936,
+	["wifi"] = 104669375183960, ["cpu"] = 77549309870247, ["monitor"] = 72664649203050,
+	["rotate-ccw"] = 110116685948665, ["refresh-cw"] = 138133190015277, ["trash-2"] = 109843431391323,
+	["download"] = 134814648082393, ["upload"] = 138212042425501, ["power"] = 96479131758775,
+	["log-out"] = 84895399304975, ["arrow-big-up"] = 93136954756149, ["footprints"] = 139192589041315,
+	["scan-eye"] = 99244790601968, ["map"] = 95107167260947, ["pin"] = 120978111007514,
+	["sparkles"] = 138635884129147, ["wand-sparkles"] = 82546429942392, ["code"] = 107380207681249,
+	["terminal"] = 106783148545356, ["plus"] = 111774323017047, ["minus"] = 118026365011536,
+	["person-standing"] = 125020872044147, ["rabbit"] = 98580518804206, ["chevron-down"] = 134243273101015,
+	["chevron-right"] = 92473583511724,
+}) do
+	Icons[name] = "rbxassetid://" .. id
+end
+
+local warnedIcons = {}
+local function resolveIcon(icon)
+	if type(icon) == "number" then
+		return icon ~= 0 and ("rbxassetid://" .. icon) or nil
+	end
+	if type(icon) ~= "string" or icon == "" then
+		return nil
+	end
+	if string.find(icon, "rbxasset") then
+		return icon
+	end
+	local found = Icons[string.lower(icon)]
+	if not found and not warnedIcons[icon] then
+		warnedIcons[icon] = true
+		warn("[Dotframe] Unknown icon '" .. icon .. "'. Load the full icon pack with Dotframe:SetIcons(url or table).")
+	end
+	return found
+end
+
+-- Adds icons from a { name = "rbxassetid://..." } table, or from a URL that
+-- returns one (loaded with game:HttpGet + loadstring). Returns how many were added.
+function Dotframe:SetIcons(source)
+	local pack = source
+	if type(source) == "string" then
+		local ok, result = pcall(function()
+			return loadstring(game:HttpGet(source))()
+		end)
+		if not ok or type(result) ~= "table" then
+			warn("[Dotframe] Could not load icons from " .. source .. ": " .. tostring(result))
+			return 0
+		end
+		pack = result
+	end
+	if type(pack) ~= "table" then
+		return 0
+	end
+	local count = 0
+	for name, id in pairs(pack) do
+		if type(name) == "string" then
+			Icons[string.lower(name)] = type(id) == "number" and ("rbxassetid://" .. id) or tostring(id)
+			count = count + 1
+		end
+	end
+	return count
+end
+
+function Dotframe:GetIcon(name)
+	return resolveIcon(name)
+end
+
+local function isAssetIcon(icon)
+	return resolveIcon(icon) ~= nil
+end
+
+local function assetUrl(icon)
+	return resolveIcon(icon) or ""
+end
+
+--------------------------------------------------------------------------------
 -- Window
 --------------------------------------------------------------------------------
 
@@ -865,6 +959,9 @@ function Dotframe:CreateWindow(settings)
 		for k, v in pairs(settings.Theme) do
 			Theme[k] = v
 		end
+	end
+	if settings.Icons then
+		Dotframe:SetIcons(settings.Icons)
 	end
 	if type(settings.Transparency) == "number" then
 		Theme.BackgroundTransparency = math.clamp(settings.Transparency, 0, 0.95)
@@ -1354,20 +1451,6 @@ end
 --------------------------------------------------------------------------------
 -- Tabs
 --------------------------------------------------------------------------------
-
-local function isAssetIcon(icon)
-	if type(icon) == "number" then
-		return icon ~= 0
-	end
-	return type(icon) == "string" and string.find(icon, "rbxasset") ~= nil
-end
-
-local function assetUrl(icon)
-	if type(icon) == "number" then
-		return "rbxassetid://" .. icon
-	end
-	return icon
-end
 
 function WindowClass:CreateTab(name, icon)
 	local tab = setmetatable({}, Tab)
@@ -2643,10 +2726,15 @@ function Tab:_holdTile(s)
 	round(fill, UDim.new(0, 20))
 	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 4, Parent = tile })
 	local ring = create("Frame", { Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, ZIndex = 2, Parent = tile })
-	round(ring)
-	local ringStroke = create("UIStroke", { Thickness = 2, Parent = ring })
-	local core = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, ZIndex = 2, Parent = ring })
-	round(core)
+	local ringStroke, core, image
+	if isAssetIcon(s.Icon) then
+		image = create("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = assetUrl(s.Icon), ZIndex = 2, Parent = ring })
+	else
+		round(ring)
+		ringStroke = create("UIStroke", { Thickness = 2, Parent = ring })
+		core = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, ZIndex = 2, Parent = ring })
+		round(core)
+	end
 	local name = label(tile, s.Name, 14, FONT_BOLD, { Position = UDim2.new(0, 16, 1, -48), Size = UDim2.new(1, -32, 0, 18), ZIndex = 2 })
 	local hint = label(tile, "", 11, FONT_MONO_BOLD, { Position = UDim2.new(0, 16, 1, -28), Size = UDim2.new(1, -32, 0, 14), ZIndex = 2 })
 	local idleHint = "HOLD " .. string.format("%.1f", holdTime) .. "S"
@@ -2655,8 +2743,12 @@ function Tab:_holdTile(s)
 		fill.BackgroundColor3 = Theme.Accent
 		name.TextColor3 = Theme.Text
 		hint.TextColor3 = Theme.SubText
-		ringStroke.Color = Theme.Text
-		core.BackgroundColor3 = Theme.Accent
+		if image then
+			image.ImageColor3 = Theme.Text
+		else
+			ringStroke.Color = Theme.Text
+			core.BackgroundColor3 = Theme.Accent
+		end
 	end)
 	self:_tileHover(tile, hit)
 	self:_registerTile(s, tile, entry, s.Name)
@@ -3233,7 +3325,7 @@ end
 --------------------------------------------------------------------------------
 
 function WindowClass:CreateConfigTab(name, icon)
-	local tab = self:CreateTab(name or "Configs", icon)
+	local tab = self:CreateTab(name or "Configs", icon or "folder")
 	local hasFS = Dotframe:HasFileSystem()
 
 	tab:CreateSection("Status")
@@ -3314,7 +3406,7 @@ function WindowClass:CreateConfigTab(name, icon)
 end
 
 function WindowClass:CreateAppearanceTab(name, icon)
-	local tab = self:CreateTab(name or "Appearance", icon)
+	local tab = self:CreateTab(name or "Appearance", icon or "palette")
 	local themeNames = { "Glass", "Dark", "Light", "Mono" }
 
 	tab:CreateSection("Theme")
