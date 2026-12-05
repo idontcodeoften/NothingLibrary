@@ -1014,19 +1014,45 @@ function Dotframe:CreateWindow(settings)
 		Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.fromOffset(WIN_W, WIN_H), BorderSizePixel = 0, ClipsDescendants = true, Parent = gui,
 	})
-	round(main, UDim.new(0, 24))
+	self._corners = { round(main, UDim.new(0, 24)) }
 	themed(main, { BackgroundColor3 = "Background", BackgroundTransparency = "BackgroundTransparency" })
 	themed(create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Parent = main }),
 		{ Color = "Stroke", Transparency = "StrokeTransparency" })
 	local mainScale = create("UIScale", { Parent = main })
 	self._main, self._mainScale = main, mainScale
 
+	-- Background layers under everything: picture, darkening, effects.
+	local bgImage = create("ImageLabel", {
+		Name = "BackgroundImage", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = "",
+		ScaleType = Enum.ScaleType.Crop, ZIndex = -3, Visible = false, Parent = main,
+	})
+	local bgDim = create("Frame", {
+		Name = "BackgroundDim", Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = -2, Visible = false, Parent = main,
+	})
+	table.insert(self._corners, round(bgImage, UDim.new(0, 24)))
+	table.insert(self._corners, round(bgDim, UDim.new(0, 24)))
+	self._fxLayer = create("Frame", {
+		Name = "Effects", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+		ClipsDescendants = true, ZIndex = -1, Parent = main,
+	})
+	self._bgImage, self._bgDim = bgImage, bgDim
+	self._background = { Source = nil, Transparency = 0, Dim = 0.35, ScaleType = "Crop" }
+	self._effect = { Name = "None", Amount = 40, Particles = {} }
+	self._maid:Give(function()
+		if self._effect.Conn then
+			self._effect.Conn:Disconnect()
+		end
+	end)
+	self._logos = {}
+	self._sideHover = settings.SidebarHover ~= false
+
 	-- Sidebar: icons only, expands over the content on hover to show tab names.
 	local sidebar = create("Frame", {
 		Name = "Sidebar", Size = UDim2.new(0, SIDEBAR, 1, 0), BackgroundTransparency = 1,
 		BorderSizePixel = 0, ZIndex = 5, Parent = main,
 	})
-	round(sidebar, UDim.new(0, 24))
+	table.insert(self._corners, round(sidebar, UDim.new(0, 24)))
 	local sideStroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Transparency = 1, Parent = sidebar })
 	local sideLine = themed(create("Frame", { Size = UDim2.new(0, 1, 1, -40), Position = UDim2.new(1, -1, 0, 20), BorderSizePixel = 0, ZIndex = 5, Parent = sidebar }),
 		{ BackgroundColor3 = "Stroke", BackgroundTransparency = "StrokeTransparency" })
@@ -1039,12 +1065,22 @@ function Dotframe:CreateWindow(settings)
 		Text = string.sub(self.Name, 1, 1), Dot = 3, Gap = 1, ZIndex = 7,
 		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
 	})
+	local logoImage = create("ImageLabel", {
+		Size = UDim2.fromScale(1, 1), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		BackgroundTransparency = 1, Visible = false, ZIndex = 7, Parent = logo,
+	})
+	round(logoImage, UDim.new(0, 13))
+	local logoTarget = { Image = logoImage, Dots = logoText, IconSize = 22 }
+	table.insert(self._logos, logoTarget)
 	local nameLabel = label(sidebar, self.Name, 15, FONT_BOLD, {
 		TextTransparency = 1, Position = UDim2.fromOffset(68, 16), Size = UDim2.new(0, 128, 0, 40), ZIndex = 6,
 	})
 	paint(function()
 		logo.BackgroundColor3 = Theme.Active
 		logoText:SetColor(Theme.OnActive)
+		if logoTarget.Tint then
+			logoImage.ImageColor3 = Theme.OnActive
+		end
 		nameLabel.TextColor3 = Theme.Text
 		sideStroke.Color = Theme.Stroke
 	end)
@@ -1088,6 +1124,9 @@ function Dotframe:CreateWindow(settings)
 	end
 	local function hoverIn()
 		hoverToken = hoverToken + 1
+		if not self._sideHover then
+			return
+		end
 		self:_setSidebar(true)
 	end
 	local function hoverOut()
@@ -1193,9 +1232,19 @@ function Dotframe:CreateWindow(settings)
 		})
 		round(openBtn)
 		local openDots = DotText.new(openBtn, { Text = string.sub(self.Name, 1, 1), Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
+		local openImage = create("ImageLabel", {
+			Size = UDim2.fromScale(1, 1), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			BackgroundTransparency = 1, Visible = false, Parent = openBtn,
+		})
+		round(openImage)
+		local openTarget = { Image = openImage, Dots = openDots, IconSize = 26 }
+		table.insert(self._logos, openTarget)
 		paint(function()
 			openBtn.BackgroundColor3 = Theme.Active
 			openDots:SetColor(Theme.OnActive)
+			if openTarget.Tint then
+				openImage.ImageColor3 = Theme.OnActive
+			end
 		end)
 		local moved = false
 		attachDrag(openBtn, openBtn, { Maid = self._maid, Keep = 52, OnStart = function() moved = false end })
@@ -1264,6 +1313,30 @@ function Dotframe:CreateWindow(settings)
 	self._maid:Give(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit))
 	fit()
 
+	-- Scenery from settings.
+	local bg = settings.Background
+	if type(bg) == "table" then
+		self:SetBackground(bg.Image, bg)
+	elseif bg then
+		self:SetBackground(bg)
+	end
+	self._blurSize = tonumber(settings.BlurSize) or 12
+	self:SetBlur(settings.Blur ~= false)
+	if settings.Effect then
+		local e = settings.Effect
+		if type(e) == "table" then
+			self:SetEffect(e.Name, e)
+		else
+			self:SetEffect(e)
+		end
+	end
+	if settings.Logo then
+		self:SetLogo(settings.Logo)
+	end
+	if settings.CornerRadius then
+		self:SetCornerRadius(settings.CornerRadius)
+	end
+
 	-- Loading screen, then the window springs in.
 	self:_intro(settings.LoadingTitle or self.Name, settings.LoadingSubtitle or "")
 	return self
@@ -1312,6 +1385,7 @@ function WindowClass:SetVisibility(visible)
 		return
 	end
 	self.Visible = visible
+	self:SetBlur()
 	local main, scale = self._main, self._mainScale
 	local view = self._gui.AbsoluteSize
 	local target = math.max(0.45, math.min(1, (view.X - 24) / WIN_W, (view.Y - 24) / WIN_H)) * self.UserScale
@@ -1327,6 +1401,250 @@ function WindowClass:SetVisibility(visible)
 				scale.Scale = target
 			end
 		end)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Scenery: background image, game blur, weather effects, logo, corners.
+--------------------------------------------------------------------------------
+
+local getAsset = fn(getcustomasset) or fn(getsynasset)
+
+-- An image source: asset id, "rbxassetid://" / http string, Lucide name, or a
+-- file path (needs getcustomasset). Returns url, isIcon.
+local function resolveImage(source)
+	if type(source) == "number" then
+		return source ~= 0 and ("rbxassetid://" .. source) or nil, false
+	end
+	if type(source) ~= "string" then
+		return nil, false
+	end
+	source = string.gsub(source, "^%s*(.-)%s*$", "%1")
+	if source == "" then
+		return nil, false
+	end
+	if tonumber(source) then
+		return "rbxassetid://" .. source, false
+	end
+	if string.find(source, "^rbx") or string.find(source, "^https?://") then
+		return source, false
+	end
+	if Icons[string.lower(source)] then
+		return Icons[string.lower(source)], true
+	end
+	if getAsset and string.find(source, "%.%a+$") then
+		local ok, exists = pcall(FS.isfile, source)
+		if ok and exists then
+			local okAsset, url = pcall(getAsset, source)
+			if okAsset and url then
+				return url, false
+			end
+		end
+	end
+	warn("[Dotframe] Image not found: " .. source)
+	return nil, false
+end
+Dotframe.ResolveImage = resolveImage
+
+local SCALE_TYPES = { Crop = true, Fit = true, Stretch = true, Tile = true }
+
+-- Window:SetBackground(image, { Transparency = 0–1, Dim = 0–1, ScaleType = "Crop" })
+-- image = asset id, "rbxassetid://..." or a file path. nil or "" removes it.
+function WindowClass:SetBackground(image, opts)
+	opts = opts or {}
+	local bg = self._background
+	if image ~= nil then
+		bg.Source = image
+	end
+	if opts.Transparency ~= nil then
+		bg.Transparency = math.clamp(tonumber(opts.Transparency) or 0, 0, 1)
+	end
+	if opts.Dim ~= nil then
+		bg.Dim = math.clamp(tonumber(opts.Dim) or 0, 0, 0.95)
+	end
+	if opts.ScaleType and SCALE_TYPES[opts.ScaleType] then
+		bg.ScaleType = opts.ScaleType
+	end
+	local url = resolveImage(bg.Source)
+	local img, dim = self._bgImage, self._bgDim
+	img.Visible = url ~= nil
+	dim.Visible = url ~= nil
+	if url then
+		img.Image = url
+		img.ScaleType = Enum.ScaleType[bg.ScaleType]
+		img.TileSize = UDim2.fromOffset(256, 256)
+		Anim.to(img, { ImageTransparency = bg.Transparency }, 0.3)
+		Anim.to(dim, { BackgroundTransparency = 1 - bg.Dim }, 0.3)
+	end
+end
+
+-- Window:SetBlur(on, size): blurs the game (not the UI) while the menu is open.
+function WindowClass:SetBlur(on, size)
+	if on ~= nil then
+		self._blurOn = on and true or false
+	end
+	if size then
+		self._blurSize = math.clamp(tonumber(size) or 12, 1, 56)
+	end
+	local blur = self._blur
+	if self._blurOn and not blur then
+		blur = create("BlurEffect", { Name = "DotframeBlur", Size = 0, Parent = workspace.CurrentCamera or game:GetService("Lighting") })
+		self._blur = self._maid:Give(blur)
+	end
+	if blur then
+		local target = (self._blurOn and self.Visible) and self._blurSize or 0
+		Anim.to(blur, { Size = target }, 0.35)
+		blur.Enabled = self._blurOn
+	end
+end
+
+-- Weather and ambient effects drawn behind the window's content.
+local EFFECTS = { "None", "Rain", "Snow", "Stars", "Fireflies", "Dust" }
+Dotframe.Effects = EFFECTS
+
+local function newParticle(kind, layer, color, fresh)
+	local p = { kind = kind, x = math.random(), y = fresh and math.random() or -0.05, phase = math.random() * 6.28 }
+	local size
+	if kind == "Rain" then
+		p.speed, p.drift = 1.1 + math.random() * 0.7, -0.12
+		size = UDim2.fromOffset(1, 10 + math.random(0, 8))
+		p.alpha = 0.55 + math.random() * 0.25
+	elseif kind == "Snow" then
+		p.speed, p.drift = 0.05 + math.random() * 0.08, 0
+		local d = math.random(2, 5)
+		size = UDim2.fromOffset(d, d)
+		p.alpha = 0.2 + math.random() * 0.4
+	elseif kind == "Stars" then
+		p.speed, p.drift = 0, 0
+		local d = math.random(1, 3)
+		size = UDim2.fromOffset(d, d)
+		p.twinkle = 0.8 + math.random() * 2
+	elseif kind == "Fireflies" then
+		p.speed, p.drift = 0, 0
+		p.ox, p.oy = p.x, p.y
+		size = UDim2.fromOffset(4, 4)
+		p.twinkle = 0.6 + math.random() * 1.2
+	else -- Dust: slow drift upwards
+		p.speed, p.drift = -(0.01 + math.random() * 0.02), 0.01
+		local d = math.random(1, 3)
+		size = UDim2.fromOffset(d, d)
+		p.alpha = 0.5 + math.random() * 0.35
+	end
+	p.frame = create("Frame", {
+		Size = size, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(p.x, p.y),
+		BackgroundColor3 = color, BackgroundTransparency = p.alpha or 0.5, BorderSizePixel = 0,
+		Rotation = kind == "Rain" and 12 or 0, Parent = layer,
+	})
+	if kind ~= "Rain" then
+		round(p.frame)
+	end
+	return p
+end
+
+-- Window:SetEffect(name, { Amount = 5–100, Color = Color3 })
+function WindowClass:SetEffect(name, opts)
+	opts = opts or {}
+	local fx = self._effect
+	if name ~= nil then
+		fx.Name = table.find(EFFECTS, name) and name or "None"
+	end
+	if opts.Amount then
+		fx.Amount = math.clamp(math.floor(tonumber(opts.Amount) or 40), 5, 100)
+	end
+	if opts.Color then
+		fx.Color = opts.Color
+	end
+	if fx.Conn then
+		fx.Conn:Disconnect()
+		fx.Conn = nil
+	end
+	for _, p in ipairs(fx.Particles) do
+		p.frame:Destroy()
+	end
+	fx.Particles = {}
+	if fx.Name == "None" then
+		return
+	end
+	local kind, layer = fx.Name, self._fxLayer
+	local color = fx.Color or Theme.Text
+	for i = 1, fx.Amount do
+		fx.Particles[i] = newParticle(kind, layer, color, true)
+	end
+	local clock = 0
+	fx.Conn = RunService.Heartbeat:Connect(function(dt)
+		if not self.Visible or Anim.Reduce then
+			return
+		end
+		clock = clock + dt
+		for i, p in ipairs(fx.Particles) do
+			if p.twinkle then
+				local glow = 0.5 + 0.5 * math.sin(clock * p.twinkle + p.phase)
+				if kind == "Fireflies" then
+					p.x = p.ox + math.sin(clock * 0.3 + p.phase) * 0.04
+					p.y = p.oy + math.cos(clock * 0.23 + p.phase * 1.3) * 0.05
+					p.frame.BackgroundTransparency = 0.15 + glow * 0.75
+				else
+					p.frame.BackgroundTransparency = 0.25 + glow * 0.7
+				end
+			else
+				p.y = p.y + p.speed * dt
+				p.x = p.x + p.drift * dt + (kind == "Snow" and math.sin(clock + p.phase) * 0.02 * dt or 0)
+				if p.y > 1.05 or p.y < -0.06 then
+					p.frame:Destroy()
+					p = newParticle(kind, layer, color, false)
+					if p.speed < 0 then
+						p.y = 1.04
+					end
+					fx.Particles[i] = p
+				end
+				if p.x < -0.02 then
+					p.x = p.x + 1.04
+				elseif p.x > 1.02 then
+					p.x = p.x - 1.04
+				end
+			end
+			p.frame.Position = UDim2.fromScale(p.x, p.y)
+		end
+	end)
+end
+
+-- Window:SetLogo(source, { Fill = bool, Tint = bool })
+-- Lucide names are tinted to match the theme; pictures fill the logo square.
+function WindowClass:SetLogo(source, opts)
+	opts = opts or {}
+	self._logoSource = source
+	local url, isIcon = resolveImage(source)
+	for _, target in ipairs(self._logos) do
+		local fill = opts.Fill
+		if fill == nil then
+			fill = not isIcon
+		end
+		target.Tint = opts.Tint
+		if target.Tint == nil then
+			target.Tint = isIcon
+		end
+		target.Image.Visible = url ~= nil
+		target.Dots.Frame.Visible = url == nil
+		if url then
+			target.Image.Image = url
+			target.Image.Size = fill and UDim2.fromScale(1, 1) or UDim2.fromOffset(target.IconSize, target.IconSize)
+			target.Image.ImageColor3 = target.Tint and Theme.OnActive or Color3.new(1, 1, 1)
+		end
+	end
+end
+
+function WindowClass:SetCornerRadius(radius)
+	radius = math.clamp(tonumber(radius) or 24, 0, 40)
+	self._cornerRadius = radius
+	for _, corner in ipairs(self._corners) do
+		corner.CornerRadius = UDim.new(0, radius)
+	end
+end
+
+function WindowClass:SetSidebarHover(on)
+	self._sideHover = on and true or false
+	if not on and self._setSidebar then
+		self:_setSidebar(false)
 	end
 end
 
@@ -2157,13 +2475,14 @@ local function keyChip(parent, props)
 		FontFace = FONT_MONO_BOLD, TextSize = 12, AutoButtonColor = false, BorderSizePixel = 0, Parent = parent,
 	})
 	local minWidth = props.MinWidth or 60
+	local pad = props.Pad or 12
 	for k, v in pairs(props) do
-		if k ~= "MinWidth" then
+		if k ~= "MinWidth" and k ~= "Pad" then
 			chip[k] = v
 		end
 	end
 	round(chip, UDim.new(0, 9))
-	padding(chip, 0, 12, 0, 12)
+	padding(chip, 0, pad, 0, pad)
 	create("UISizeConstraint", { MinSize = Vector2.new(minWidth, 0), Parent = chip })
 	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Parent = chip })
 	local blink
@@ -2565,9 +2884,9 @@ function Tab:_sliderTile(s, snap, decimals)
 	local show, fromPosition, caption, number, suffix
 
 	if dial then
-		local COUNT, RADIUS = 24, 31
+		local COUNT, RADIUS = 26, 35
 		local ring = create("Frame", {
-			Size = UDim2.fromOffset(74, 74), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 50),
+			Size = UDim2.fromOffset(80, 80), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 50),
 			BackgroundTransparency = 1, ZIndex = 2, Parent = tile,
 		})
 		for k = 1, COUNT do
@@ -2580,9 +2899,10 @@ function Tab:_sliderTile(s, snap, decimals)
 			round(d)
 			dots[k] = d
 		end
-		number = DotText.new(ring, { Text = "", Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 2 })
+		-- Small dots so three digits fit inside the ring.
+		number = DotText.new(ring, { Text = "", Dot = 2, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 2 })
 		caption = label(tile, string.upper(s.Name or ""), 11, FONT_MONO_BOLD, {
-			Position = UDim2.new(0, 10, 1, -26), Size = UDim2.new(1, -20, 0, 14),
+			Position = UDim2.new(0, 10, 1, -22), Size = UDim2.new(1, -20, 0, 14),
 			TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 2,
 		})
 		show = function()
@@ -2830,9 +3150,10 @@ function Tab:CreateKeybindTile(t)
 		searchText = searchText .. " " .. (k.Name or "")
 		local y = 38 + (i - 1) * rowH
 		local chip, paintChip = keyChip(tile, {
-			Position = UDim2.fromOffset(14, y), Size = UDim2.fromOffset(0, 28), ZIndex = 3, MinWidth = 54, TextSize = 11,
+			Position = UDim2.fromOffset(16, y), Size = UDim2.fromOffset(68, 28), AutomaticSize = Enum.AutomaticSize.None,
+			ZIndex = 3, MinWidth = 68, Pad = 6, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd,
 		})
-		local name = label(tile, k.Name, 13, FONT_UI, { Position = UDim2.fromOffset(84, y), Size = UDim2.new(1, -150, 0, 28), ZIndex = 2 })
+		local name = label(tile, k.Name, 13, FONT_UI, { Position = UDim2.fromOffset(96, y), Size = UDim2.new(1, -164, 0, 28), ZIndex = 2 })
 		local mode = label(tile, k.HoldToInteract and "HOLD" or "PRESS", 10, FONT_MONO_BOLD, {
 			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, y), Size = UDim2.fromOffset(50, 28),
 			TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 2,
@@ -2913,7 +3234,7 @@ function Tab:CreateStat(s)
 		suffix.Position = UDim2.fromOffset(16 + number.Width + 6, 34 + number.Frame.Size.Y.Offset - 13)
 		local top = tonumber(s.Max) or 0
 		for _, h in ipairs(history) do
-			top = math.max(top, h)
+			top = math.max(top, h * 1.3)
 		end
 		for i, bar in ipairs(bars) do
 			local h = history[#history - BARS + i]
@@ -3420,6 +3741,52 @@ function WindowClass:CreateAppearanceTab(name, icon)
 	end })
 	tab:CreateSlider({ Name = "Window transparency", Range = { 0, 90 }, Increment = 5, Suffix = "%", CurrentValue = math.floor(Theme.BackgroundTransparency * 100 + 0.5), Flag = "Dotframe_Transparency", Callback = function(v)
 		self:SetTransparency(v / 100)
+	end })
+
+	tab:CreateSection("Background")
+	local bg = self._background
+	tab:CreateInput({ Name = "Background image", CurrentValue = type(bg.Source) == "string" and bg.Source or (bg.Source and tostring(bg.Source) or ""),
+		PlaceholderText = "Asset id or file path", RemoveTextAfterFocusLost = false, Flag = "Dotframe_Background", Callback = function(text)
+		self:SetBackground(text)
+	end })
+	tab:CreateSlider({ Name = "Image visibility", Range = { 0, 100 }, Increment = 5, Suffix = "%", CurrentValue = math.floor((1 - bg.Transparency) * 100 + 0.5), Flag = "Dotframe_BackgroundOpacity", Callback = function(v)
+		self:SetBackground(nil, { Transparency = 1 - v / 100 })
+	end })
+	tab:CreateSlider({ Name = "Darken image", Range = { 0, 90 }, Increment = 5, Suffix = "%", CurrentValue = math.floor(bg.Dim * 100 + 0.5), Flag = "Dotframe_BackgroundDim", Callback = function(v)
+		self:SetBackground(nil, { Dim = v / 100 })
+	end })
+	tab:CreateDropdown({ Name = "Image fit", Options = { "Crop", "Fit", "Stretch", "Tile" }, CurrentOption = { bg.ScaleType }, MultipleOptions = false, Flag = "Dotframe_BackgroundFit", Callback = function(opts)
+		self:SetBackground(nil, { ScaleType = opts[1] })
+	end })
+	tab:CreateToggle({ Name = "Blur the game behind the menu", CurrentValue = self._blurOn, Flag = "Dotframe_Blur", Callback = function(on)
+		self:SetBlur(on)
+	end })
+	tab:CreateSlider({ Name = "Blur strength", Range = { 4, 40 }, Increment = 2, CurrentValue = self._blurSize, Flag = "Dotframe_BlurSize", Callback = function(v)
+		self:SetBlur(nil, v)
+	end })
+
+	tab:CreateSection("Effects")
+	local fx = self._effect
+	tab:CreateDropdown({ Name = "Effect", Options = EFFECTS, CurrentOption = { fx.Name }, MultipleOptions = false, Flag = "Dotframe_Effect", Callback = function(opts)
+		self:SetEffect(opts[1])
+	end })
+	tab:CreateSlider({ Name = "Amount", Range = { 5, 100 }, Increment = 5, CurrentValue = fx.Amount, Flag = "Dotframe_EffectAmount", Callback = function(v)
+		self:SetEffect(nil, { Amount = v })
+	end })
+	tab:CreateColorPicker({ Name = "Effect colour", Color = fx.Color or Color3.new(1, 1, 1), Flag = "Dotframe_EffectColor", Callback = function(color)
+		self:SetEffect(nil, { Color = color })
+	end })
+
+	tab:CreateSection("Window")
+	tab:CreateInput({ Name = "Logo", CurrentValue = type(self._logoSource) == "string" and self._logoSource or "",
+		PlaceholderText = "Icon name, asset id or file", RemoveTextAfterFocusLost = false, Flag = "Dotframe_Logo", Callback = function(text)
+		self:SetLogo(text ~= "" and text or nil)
+	end })
+	tab:CreateSlider({ Name = "Corner radius", Range = { 0, 40 }, Increment = 2, Suffix = "px", CurrentValue = self._cornerRadius or 24, Flag = "Dotframe_Corner", Callback = function(v)
+		self:SetCornerRadius(v)
+	end })
+	tab:CreateToggle({ Name = "Open sidebar on hover", CurrentValue = self._sideHover, Flag = "Dotframe_SidebarHover", Callback = function(on)
+		self:SetSidebarHover(on)
 	end })
 
 	tab:CreateSection("Layout")
