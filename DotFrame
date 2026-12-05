@@ -297,7 +297,7 @@ end
 
 local Themes = {
 	Glass = {
-		Background = Color3.fromRGB(16, 16, 18), BackgroundTransparency = 0.2,
+		Background = Color3.fromRGB(16, 16, 18), BackgroundTransparency = 0.42,
 		Surface = Color3.fromRGB(255, 255, 255), SurfaceTransparency = 0.95,
 		SurfaceHover = Color3.fromRGB(255, 255, 255), SurfaceHoverTransparency = 0.91,
 		Stroke = Color3.fromRGB(255, 255, 255), StrokeTransparency = 0.86,
@@ -1561,10 +1561,10 @@ function WindowClass:SetBackground(image, opts)
 end
 
 -- Window:SetBlur(on, strength 0–1): blurs the game only behind the window.
--- A near-invisible glass pane sits in front of the camera, exactly over the
--- window, and a depth-of-field effect blurs what is seen through it. Roblox
--- shows it at graphics quality 8 and up; below that nothing is drawn.
--- It only updates when the camera or the window moves.
+-- A near-invisible glass pane sits just in front of the camera, exactly over
+-- the window, and a depth-of-field effect blurs what is seen through it (the
+-- same trick Fluent's "acrylic" uses). Roblox draws it at graphics quality 8+.
+-- The window must be see-through for it to show (Transparency ~0.4 or more).
 function WindowClass:SetBlur(on, strength)
 	if on ~= nil then
 		self._blurOn = on and true or false
@@ -1586,41 +1586,85 @@ function WindowClass:SetBlur(on, strength)
 	end
 	glass.Active = active
 	glass.Dof.NearIntensity = self._blurStrength or 1
-	glass.Dof.Enabled = active
+	glass.Dof.Parent = active and game:GetService("Lighting") or nil
 	glass.Part.Transparency = active and 0.98 or 1
+	-- Other depth-of-field effects would fight ours: pause them meanwhile.
+	for effect, enabled in pairs(glass.Others) do
+		if effect.Parent then
+			effect.Enabled = (not active) and enabled
+		end
+	end
 	if active then
 		glass.Update()
+		self:_checkQuality()
 	end
+end
+
+-- Tells the player once if their graphics setting is too low to show blur.
+function WindowClass:_checkQuality()
+	if self._qualityChecked then
+		return
+	end
+	self._qualityChecked = true
+	pcall(function()
+		local level = UserSettings():GetService("UserGameSettings").SavedQualityLevel
+		local n = tonumber(string.match(level.Name, "%d+"))
+		if n and n < 8 then
+			Dotframe:Notify({
+				Title = "Blur",
+				Content = "Background blur shows at graphics quality 8 or higher. Yours is " .. n .. ".",
+				Duration = 6,
+			})
+		end
+	end)
 end
 
 function WindowClass:_buildGlass()
 	local main = self._main
-	local glass = { Active = false }
+	local glass = { Active = false, Others = {} }
 	self._glass = glass
+	local Lighting = game:GetService("Lighting")
 	local function camera()
 		return workspace.CurrentCamera
 	end
+	pcall(function()
+		for _, holder in ipairs({ Lighting, camera() }) do
+			for _, child in ipairs(holder:GetChildren()) do
+				if child:IsA("DepthOfFieldEffect") then
+					glass.Others[child] = child.Enabled
+				end
+			end
+		end
+	end)
 	glass.Dof = self._maid:Give(create("DepthOfFieldEffect", {
-		Name = "DotframeBlur", FarIntensity = 0, FocusDistance = 51.6, InFocusRadius = 50,
-		NearIntensity = 1, Enabled = false, Parent = game:GetService("Lighting"),
+		Name = "DotframeBlur", FarIntensity = 0, InFocusRadius = 0.1, NearIntensity = 1,
 	}))
 	glass.Part = self._maid:Give(create("Part", {
 		Name = "DotframeGlass", Material = Enum.Material.Glass, Color = Color3.new(0, 0, 0), Transparency = 1,
 		Size = Vector3.new(1, 1, 0), Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false,
-		CastShadow = false, Locked = true, Parent = camera(),
+		CastShadow = false, Locked = true, Parent = workspace,
 	}))
 	glass.Mesh = create("SpecialMesh", { MeshType = Enum.MeshType.Brick, Offset = Vector3.new(0, 0, -0.000001), Parent = glass.Part })
+	self._maid:Give(function()
+		for effect, enabled in pairs(glass.Others) do
+			if effect.Parent then
+				effect.Enabled = enabled
+			end
+		end
+	end)
 
-	local DEPTH, INSET = 0.001, 2
+	local DEPTH = 0.001
 	local function update()
 		if not glass.Active then
 			return
 		end
-		pcall(function()
+		local ok, err = pcall(function()
 			local cam = camera()
+			-- Pull in from the rounded corners a little (more on big screens).
+			local inset = 4 + cam.ViewportSize.Y / 2560 * 24
 			local pos, size = main.AbsolutePosition, main.AbsoluteSize
-			local x0, y0 = pos.X + INSET, pos.Y + INSET
-			local x1, y1 = pos.X + size.X - INSET, pos.Y + size.Y - INSET
+			local x0, y0 = pos.X + inset, pos.Y + inset
+			local x1, y1 = pos.X + size.X - inset, pos.Y + size.Y - inset
 			local function at(x, y)
 				local ray = cam:ScreenPointToRay(x, y)
 				return ray.Origin + ray.Direction * DEPTH
@@ -1629,28 +1673,32 @@ function WindowClass:_buildGlass()
 			local cf = cam.CFrame
 			glass.Part.CFrame = CFrame.fromMatrix((tl + br) / 2, cf.XVector, cf.YVector, cf.ZVector)
 			glass.Mesh.Scale = Vector3.new((tr - tl).Magnitude, (tr - br).Magnitude, 0)
-			if glass.Part.Parent ~= cam then
-				glass.Part.Parent = cam
-			end
 		end)
+		if not ok and not glass.Warned and CFrame then
+			glass.Warned = true
+			warn("[Dotframe] Blur update failed: " .. tostring(err))
+		end
 	end
 	glass.Update = update
 	-- Event-driven: no per-frame work while nothing moves.
-	local camConn
+	local camConns = {}
 	local function watchCamera()
-		if camConn then
-			camConn:Disconnect()
+		for _, c in ipairs(camConns) do
+			c:Disconnect()
 		end
+		camConns = {}
 		local cam = camera()
 		if cam then
-			camConn = cam:GetPropertyChangedSignal("CFrame"):Connect(update)
+			for _, prop in ipairs({ "CFrame", "ViewportSize", "FieldOfView" }) do
+				table.insert(camConns, cam:GetPropertyChangedSignal(prop):Connect(update))
+			end
 		end
 		update()
 	end
 	watchCamera()
 	self._maid:Give(function()
-		if camConn then
-			camConn:Disconnect()
+		for _, c in ipairs(camConns) do
+			c:Disconnect()
 		end
 	end)
 	self._maid:Give(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(watchCamera))
@@ -1991,10 +2039,9 @@ function WindowClass:CreateTab(name, icon)
 
 	local page = create("ScrollingFrame", {
 		Name = tab.Name, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
-		ScrollBarThickness = 2, ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 0, ScrollingDirection = Enum.ScrollingDirection.Y,
 		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false, Parent = self._pages,
 	})
-	themed(page, { ScrollBarImageColor3 = "SubText" })
 	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
 	padding(page, 2, 16, 16, 16)
 	tab._page = page
@@ -2166,6 +2213,73 @@ end
 --------------------------------------------------------------------------------
 -- Elements
 --------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+-- Columns: Tab:CreateColumns(2) or Tab:CreateColumns({ 2, 1 }) returns one
+-- object per column. Each takes the same Create* calls as a tab, so rows
+-- (buttons, toggles, tiles...) can sit side by side. Narrow windows stack
+-- the columns on top of each other.
+--------------------------------------------------------------------------------
+
+function Tab:CreateColumns(spec)
+	local root = self._root or self
+	local weights = {}
+	if type(spec) == "table" then
+		for _, w in ipairs(spec) do
+			table.insert(weights, math.max(0.1, tonumber(w) or 1))
+		end
+	else
+		for i = 1, math.clamp(math.floor(tonumber(spec) or 2), 1, 4) do
+			weights[i] = 1
+		end
+	end
+	local total, count, GAP = 0, #weights, 6
+	for _, w in ipairs(weights) do
+		total = total + w
+	end
+	local holder = create("Frame", {
+		Name = "Columns", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1, LayoutOrder = self:_nextOrder(), Parent = self._page,
+	})
+	local layout = create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, GAP),
+		SortOrder = Enum.SortOrder.LayoutOrder, Parent = holder,
+	})
+	local columns, frames = {}, {}
+	for i = 1, count do
+		local frame = create("Frame", {
+			Name = "Column" .. i, AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+			LayoutOrder = i, Parent = holder,
+		})
+		create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = frame })
+		frames[i] = frame
+		local column = setmetatable({ _page = frame, _root = root, _order = 0, _section = self._section, Name = root.Name }, { __index = root })
+		column._refresh = function()
+			return root:_refresh()
+		end
+		column._queueRefresh = function()
+			return root:_queueRefresh()
+		end
+		columns[i] = column
+	end
+	local stacked
+	local function lay()
+		local width = holder.AbsoluteSize.X
+		local stack = count > 1 and width > 0 and width / count < 170
+		if stack == stacked then
+			return
+		end
+		stacked = stack
+		layout.FillDirection = stack and Enum.FillDirection.Vertical or Enum.FillDirection.Horizontal
+		for i, frame in ipairs(frames) do
+			local share = weights[i] / total
+			frame.Size = stack and UDim2.new(1, 0, 0, 0) or UDim2.new(share, -GAP * (count - 1) * share, 0, 0)
+		end
+	end
+	lay()
+	root._window._maid:Give(holder:GetPropertyChangedSignal("AbsoluteSize"):Connect(lay))
+	return table.unpack(columns)
+end
 
 function Tab:CreateSection(name)
 	local section = { Type = "Section", Name = name, _items = {}, _collapsed = false }
@@ -2492,15 +2606,16 @@ function Tab:CreateInput(s)
 	s.Type = "Input"
 	s.CurrentValue = s.CurrentValue or ""
 	local row = self:_row(48, "Input")
-	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -220, 1, 0) })
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(0.45, -16, 1, 0) })
 	local box = create("TextBox", {
-		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(190, 32),
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.new(0.55, -12, 0, 32),
 		Text = s.CurrentValue, PlaceholderText = s.PlaceholderText or "", ClearTextOnFocus = false,
 		FontFace = FONT_UI, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right,
 		TextTruncate = Enum.TextTruncate.AtEnd, BorderSizePixel = 0, Parent = row,
 	})
 	round(box, UDim.new(0, 10))
 	padding(box, 0, 12, 0, 12)
+	create("UISizeConstraint", { MaxSize = Vector2.new(190, 32), Parent = box })
 	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1.5, Transparency = 1, Parent = box })
 	paint(function()
 		name.TextColor3 = Theme.Text
@@ -2952,10 +3067,11 @@ function Tab:_grid()
 		LayoutOrder = self:_nextOrder(), Parent = self._page,
 	})
 	local block = { Frame = frame, Tiles = {}, Cols = 0 }
-	self._blocks = self._blocks or {}
-	table.insert(self._blocks, block)
+	local root = self._root or self
+	root._blocks = root._blocks or {}
+	table.insert(root._blocks, block)
 	self._lastBlock = block
-	local tab = self
+	local tab = root
 	self._window._maid:Give(frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
 		if block.Cols ~= tab:_columns(frame) then
 			tab:_layoutBlock(block)
@@ -3157,11 +3273,16 @@ function Tab:_sliderTile(s, snap, decimals)
 			round(d)
 			dots[k] = d
 		end
-		-- Small dots so three digits fit inside the ring.
-		number = DotText.new(ring, { Text = "", Dot = 2, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 2 })
-		caption = label(tile, string.upper(s.Name or ""), 11, FONT_MONO_BOLD, {
+		-- The ring stays clear; the value sits in the caption under it.
+		local hub = create("Frame", {
+			Size = UDim2.fromOffset(6, 6), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			BorderSizePixel = 0, ZIndex = 2, Parent = ring,
+		})
+		round(hub)
+		local upperName = string.upper(s.Name or "")
+		caption = label(tile, upperName, 11, FONT_MONO_BOLD, {
 			Position = UDim2.new(0, 10, 1, -20), Size = UDim2.new(1, -20, 0, 14),
-			TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 2,
+			TextXAlignment = Enum.TextXAlignment.Center, RichText = true, ZIndex = 2,
 		})
 		show = function()
 			local a = alpha()
@@ -3173,8 +3294,8 @@ function Tab:_sliderTile(s, snap, decimals)
 				d.BackgroundTransparency = on and 0 or 0.7
 				d.Size = tip and UDim2.fromOffset(8, 8) or UDim2.fromOffset(5, 5)
 			end
-			number:SetText(fmt(s.CurrentValue))
-			number:SetColor(Theme.Text)
+			hub.BackgroundColor3 = Theme.SubText
+			caption.Text = upperName .. '  <font color="#' .. Theme.Text:ToHex() .. '">' .. fmt(s.CurrentValue) .. (s.Suffix or "") .. "</font>"
 		end
 		fromPosition = function(pos)
 			local at, size = ring.AbsolutePosition, ring.AbsoluteSize
