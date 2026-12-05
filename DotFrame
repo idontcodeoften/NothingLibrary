@@ -1,0 +1,2596 @@
+--[[
+	Dotframe UI · v0.1.0
+	A Roblox UI library with Nothing OS's voice (monochrome, dot-matrix type, one red signal)
+	and iOS's ergonomics (grouped rows, pill switches, springy motion, glass).
+
+	Called the same way as Rayfield:
+		local Window = Dotframe:CreateWindow({ Name = "...", ConfigurationSaving = { Enabled = true, FileName = "..." } })
+		local Tab = Window:CreateTab("Player", 4483362458)
+		Tab:CreateToggle({ Name = "...", CurrentValue = false, Flag = "...", Callback = function(v) end })
+		Dotframe:LoadConfiguration()
+
+	Extra on top of Rayfield: floating widgets (Dotframe:CreateWidget, Element:Pin()),
+	a built-in Configs tab (Window:CreateConfigTab) and Appearance tab (Window:CreateAppearanceTab).
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Dotframe = {
+	Flags = {},
+	Version = "0.1.0",
+}
+
+--------------------------------------------------------------------------------
+-- File functions (same ones Rayfield uses). Swap them with Dotframe:SetFileAdapter.
+--------------------------------------------------------------------------------
+
+-- Reading an undefined global gives nil in Luau, so this is safe in any game.
+local function fn(value)
+	return type(value) == "function" and value or nil
+end
+
+local FS = {
+	write = fn(writefile),
+	read = fn(readfile),
+	isfile = fn(isfile),
+	isfolder = fn(isfolder),
+	makefolder = fn(makefolder),
+	listfiles = fn(listfiles),
+	delfile = fn(delfile),
+}
+
+function Dotframe:SetFileAdapter(adapter)
+	for key, value in pairs(adapter or {}) do
+		FS[key] = value
+	end
+end
+
+function Dotframe:HasFileSystem()
+	return FS.write ~= nil and FS.read ~= nil and FS.isfile ~= nil
+end
+
+local function ensureFolder(path)
+	if not (FS.isfolder and FS.makefolder) then
+		return
+	end
+	local built = ""
+	for part in string.gmatch(path, "[^/]+") do
+		built = (built == "") and part or (built .. "/" .. part)
+		local ok, exists = pcall(FS.isfolder, built)
+		if ok and not exists then
+			pcall(FS.makefolder, built)
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Small helpers
+--------------------------------------------------------------------------------
+
+local function create(className, props, children)
+	local inst = Instance.new(className)
+	local parent
+	for key, value in pairs(props or {}) do
+		if key == "Parent" then
+			parent = value
+		else
+			inst[key] = value
+		end
+	end
+	for _, child in ipairs(children or {}) do
+		child.Parent = inst
+	end
+	if parent then
+		inst.Parent = parent
+	end
+	return inst
+end
+
+local function round(inst, radius)
+	return create("UICorner", { CornerRadius = radius or UDim.new(1, 0), Parent = inst })
+end
+
+local function padding(inst, top, right, bottom, left)
+	return create("UIPadding", {
+		PaddingTop = UDim.new(0, top or 0),
+		PaddingRight = UDim.new(0, right or 0),
+		PaddingBottom = UDim.new(0, bottom or 0),
+		PaddingLeft = UDim.new(0, left or 0),
+		Parent = inst,
+	})
+end
+
+local function inside(gui, position)
+	if not gui or not gui.Visible then
+		return false
+	end
+	local p, s = gui.AbsolutePosition, gui.AbsoluteSize
+	return position.X >= p.X and position.X <= p.X + s.X and position.Y >= p.Y and position.Y <= p.Y + s.Y
+end
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function isMove(input)
+	return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function copy(t)
+	local out = {}
+	for k, v in pairs(t) do
+		out[k] = v
+	end
+	return out
+end
+
+--------------------------------------------------------------------------------
+-- Signal and Maid (cleanup)
+--------------------------------------------------------------------------------
+
+local Signal = {}
+Signal.__index = Signal
+
+function Signal.new()
+	return setmetatable({ _fns = {} }, Signal)
+end
+
+function Signal:Connect(fn)
+	local fns = self._fns
+	table.insert(fns, fn)
+	return {
+		Disconnect = function()
+			for i, f in ipairs(fns) do
+				if f == fn then
+					table.remove(fns, i)
+					break
+				end
+			end
+		end,
+	}
+end
+
+function Signal:Fire(...)
+	local snapshot = table.move(self._fns, 1, #self._fns, 1, {})
+	for _, fn in ipairs(snapshot) do
+		task.spawn(fn, ...)
+	end
+end
+
+local Maid = {}
+Maid.__index = Maid
+
+function Maid.new()
+	return setmetatable({ _tasks = {} }, Maid)
+end
+
+function Maid:Give(item)
+	table.insert(self._tasks, item)
+	return item
+end
+
+function Maid:Clean()
+	local tasks = self._tasks
+	self._tasks = {}
+	for i = #tasks, 1, -1 do
+		local item = tasks[i]
+		local kind = typeof(item)
+		if kind == "RBXScriptConnection" then
+			item:Disconnect()
+		elseif kind == "Instance" then
+			item:Destroy()
+		elseif kind == "function" then
+			pcall(item)
+		elseif kind == "table" and item.Disconnect then
+			item:Disconnect()
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Animation: TweenService does the work on the engine side. One cached TweenInfo
+-- per (time, style); a new tween on the same property replaces the old one.
+--------------------------------------------------------------------------------
+
+local Anim = { Reduce = false }
+local infoCache = {}
+
+local function tweenInfo(t, style, direction, repeatCount, reverses)
+	style = style or Enum.EasingStyle.Quint
+	direction = direction or Enum.EasingDirection.Out
+	local key = table.concat({ t, style.Name, direction.Name, repeatCount or 0, tostring(reverses) }, "|")
+	local info = infoCache[key]
+	if not info then
+		info = TweenInfo.new(t, style, direction, repeatCount or 0, reverses or false)
+		infoCache[key] = info
+	end
+	return info
+end
+
+function Anim.to(inst, props, t, style, direction)
+	t = t or 0.25
+	if Anim.Reduce or t <= 0 then
+		for key, value in pairs(props) do
+			inst[key] = value
+		end
+		return nil
+	end
+	local tween = TweenService:Create(inst, tweenInfo(t, style, direction), props)
+	tween:Play()
+	return tween
+end
+
+function Anim.spring(inst, props, t)
+	return Anim.to(inst, props, t or 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+end
+
+function Anim.loop(inst, props, t)
+	if Anim.Reduce then
+		return nil
+	end
+	local tween = TweenService:Create(inst, tweenInfo(t, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), props)
+	tween:Play()
+	return tween
+end
+
+local function press(row)
+	local s = row:FindFirstChild("PressScale") or create("UIScale", { Name = "PressScale", Parent = row })
+	Anim.to(s, { Scale = 0.97 }, 0.08)
+	task.delay(0.08, function()
+		Anim.spring(s, { Scale = 1 }, 0.35)
+	end)
+end
+
+--------------------------------------------------------------------------------
+-- Callbacks never break the UI: they run in their own thread inside pcall.
+--------------------------------------------------------------------------------
+
+local function safeCall(fn, ...)
+	if type(fn) ~= "function" then
+		return
+	end
+	local args = table.pack(...)
+	task.spawn(function()
+		local ok, err = pcall(fn, table.unpack(args, 1, args.n))
+		if not ok then
+			warn("[Dotframe] Callback error: " .. tostring(err))
+			Dotframe:Notify({ Title = "Callback error", Content = tostring(err), Duration = 5 })
+		end
+	end)
+end
+
+--------------------------------------------------------------------------------
+-- Themes
+--------------------------------------------------------------------------------
+
+local Themes = {
+	Glass = {
+		Background = Color3.fromRGB(16, 16, 18), BackgroundTransparency = 0.2,
+		Surface = Color3.fromRGB(255, 255, 255), SurfaceTransparency = 0.95,
+		SurfaceHover = Color3.fromRGB(255, 255, 255), SurfaceHoverTransparency = 0.91,
+		Stroke = Color3.fromRGB(255, 255, 255), StrokeTransparency = 0.86,
+		Field = Color3.fromRGB(255, 255, 255), FieldTransparency = 0.93,
+		Text = Color3.fromRGB(255, 255, 255), SubText = Color3.fromRGB(174, 174, 178),
+		Accent = Color3.fromRGB(215, 25, 33), OnAccent = Color3.fromRGB(255, 255, 255),
+		Track = Color3.fromRGB(255, 255, 255), TrackTransparency = 0.82,
+		Knob = Color3.fromRGB(255, 255, 255), KnobOn = Color3.fromRGB(255, 255, 255),
+		Active = Color3.fromRGB(255, 255, 255), OnActive = Color3.fromRGB(0, 0, 0),
+		Island = Color3.fromRGB(0, 0, 0),
+	},
+	Dark = {
+		Background = Color3.fromRGB(10, 10, 10), BackgroundTransparency = 0,
+		Surface = Color3.fromRGB(28, 28, 30), SurfaceTransparency = 0,
+		SurfaceHover = Color3.fromRGB(40, 40, 42), SurfaceHoverTransparency = 0,
+		Stroke = Color3.fromRGB(255, 255, 255), StrokeTransparency = 0.9,
+		Field = Color3.fromRGB(44, 44, 46), FieldTransparency = 0,
+		Text = Color3.fromRGB(255, 255, 255), SubText = Color3.fromRGB(174, 174, 178),
+		Accent = Color3.fromRGB(215, 25, 33), OnAccent = Color3.fromRGB(255, 255, 255),
+		Track = Color3.fromRGB(72, 72, 74), TrackTransparency = 0,
+		Knob = Color3.fromRGB(255, 255, 255), KnobOn = Color3.fromRGB(255, 255, 255),
+		Active = Color3.fromRGB(255, 255, 255), OnActive = Color3.fromRGB(0, 0, 0),
+		Island = Color3.fromRGB(0, 0, 0),
+	},
+	Light = {
+		Background = Color3.fromRGB(242, 242, 247), BackgroundTransparency = 0.04,
+		Surface = Color3.fromRGB(255, 255, 255), SurfaceTransparency = 0,
+		SurfaceHover = Color3.fromRGB(234, 234, 239), SurfaceHoverTransparency = 0,
+		Stroke = Color3.fromRGB(0, 0, 0), StrokeTransparency = 0.9,
+		Field = Color3.fromRGB(0, 0, 0), FieldTransparency = 0.95,
+		Text = Color3.fromRGB(0, 0, 0), SubText = Color3.fromRGB(99, 99, 102),
+		Accent = Color3.fromRGB(215, 25, 33), OnAccent = Color3.fromRGB(255, 255, 255),
+		Track = Color3.fromRGB(0, 0, 0), TrackTransparency = 0.85,
+		Knob = Color3.fromRGB(255, 255, 255), KnobOn = Color3.fromRGB(255, 255, 255),
+		Active = Color3.fromRGB(0, 0, 0), OnActive = Color3.fromRGB(255, 255, 255),
+		Island = Color3.fromRGB(0, 0, 0),
+	},
+	Mono = {
+		Background = Color3.fromRGB(0, 0, 0), BackgroundTransparency = 0,
+		Surface = Color3.fromRGB(18, 18, 18), SurfaceTransparency = 0,
+		SurfaceHover = Color3.fromRGB(30, 30, 30), SurfaceHoverTransparency = 0,
+		Stroke = Color3.fromRGB(255, 255, 255), StrokeTransparency = 0.8,
+		Field = Color3.fromRGB(30, 30, 30), FieldTransparency = 0,
+		Text = Color3.fromRGB(255, 255, 255), SubText = Color3.fromRGB(160, 160, 160),
+		Accent = Color3.fromRGB(255, 255, 255), OnAccent = Color3.fromRGB(0, 0, 0),
+		Track = Color3.fromRGB(60, 60, 60), TrackTransparency = 0,
+		Knob = Color3.fromRGB(255, 255, 255), KnobOn = Color3.fromRGB(0, 0, 0),
+		Active = Color3.fromRGB(255, 255, 255), OnActive = Color3.fromRGB(0, 0, 0),
+		Island = Color3.fromRGB(0, 0, 0),
+	},
+}
+Dotframe.Themes = Themes
+
+local Theme = copy(Themes.Glass)
+Dotframe.Theme = Theme
+
+-- Every element registers one painter; changing the theme re-runs them all.
+local Painters = {}
+local function paint(fn)
+	table.insert(Painters, fn)
+	fn()
+	return fn
+end
+
+local function themed(inst, map)
+	paint(function()
+		for prop, key in pairs(map) do
+			inst[prop] = Theme[key]
+		end
+	end)
+	return inst
+end
+
+local function repaint()
+	for _, fn in ipairs(Painters) do
+		local ok, err = pcall(fn)
+		if not ok then
+			warn("[Dotframe] Paint error: " .. tostring(err))
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Fonts
+--------------------------------------------------------------------------------
+
+local FONT_UI = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Medium)
+local FONT_BOLD = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold)
+local FONT_MONO = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Medium)
+local FONT_MONO_BOLD = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Bold)
+
+local function label(parent, text, size, font, props)
+	local l = create("TextLabel", {
+		BackgroundTransparency = 1,
+		FontFace = font or FONT_UI,
+		TextSize = size or 14,
+		Text = text or "",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Size = UDim2.fromScale(1, 1),
+		Parent = parent,
+	})
+	for key, value in pairs(props or {}) do
+		l[key] = value
+	end
+	return l
+end
+
+--------------------------------------------------------------------------------
+-- Dot-matrix text: 5×7 glyphs drawn from a pool of round frames.
+-- Used for titles and numbers only, so the frame count stays small.
+--------------------------------------------------------------------------------
+
+local GLYPH_ROWS = {
+	A = { "01110", "10001", "10001", "11111", "10001", "10001", "10001" },
+	B = { "11110", "10001", "10001", "11110", "10001", "10001", "11110" },
+	C = { "01110", "10001", "10000", "10000", "10000", "10001", "01110" },
+	D = { "11110", "10001", "10001", "10001", "10001", "10001", "11110" },
+	E = { "11111", "10000", "10000", "11110", "10000", "10000", "11111" },
+	F = { "11111", "10000", "10000", "11110", "10000", "10000", "10000" },
+	G = { "01110", "10001", "10000", "10111", "10001", "10001", "01111" },
+	H = { "10001", "10001", "10001", "11111", "10001", "10001", "10001" },
+	I = { "01110", "00100", "00100", "00100", "00100", "00100", "01110" },
+	J = { "00111", "00010", "00010", "00010", "00010", "10010", "01100" },
+	K = { "10001", "10010", "10100", "11000", "10100", "10010", "10001" },
+	L = { "10000", "10000", "10000", "10000", "10000", "10000", "11111" },
+	M = { "10001", "11011", "10101", "10101", "10001", "10001", "10001" },
+	N = { "10001", "10001", "11001", "10101", "10011", "10001", "10001" },
+	O = { "01110", "10001", "10001", "10001", "10001", "10001", "01110" },
+	P = { "11110", "10001", "10001", "11110", "10000", "10000", "10000" },
+	Q = { "01110", "10001", "10001", "10001", "10101", "10010", "01101" },
+	R = { "11110", "10001", "10001", "11110", "10100", "10010", "10001" },
+	S = { "01111", "10000", "10000", "01110", "00001", "00001", "11110" },
+	T = { "11111", "00100", "00100", "00100", "00100", "00100", "00100" },
+	U = { "10001", "10001", "10001", "10001", "10001", "10001", "01110" },
+	V = { "10001", "10001", "10001", "10001", "10001", "01010", "00100" },
+	W = { "10001", "10001", "10001", "10101", "10101", "10101", "01010" },
+	X = { "10001", "10001", "01010", "00100", "01010", "10001", "10001" },
+	Y = { "10001", "10001", "01010", "00100", "00100", "00100", "00100" },
+	Z = { "11111", "00001", "00010", "00100", "01000", "10000", "11111" },
+	["0"] = { "01110", "10001", "10011", "10101", "11001", "10001", "01110" },
+	["1"] = { "00100", "01100", "00100", "00100", "00100", "00100", "01110" },
+	["2"] = { "01110", "10001", "00001", "00010", "00100", "01000", "11111" },
+	["3"] = { "11111", "00010", "00100", "00010", "00001", "10001", "01110" },
+	["4"] = { "00010", "00110", "01010", "10010", "11111", "00010", "00010" },
+	["5"] = { "11111", "10000", "11110", "00001", "00001", "10001", "01110" },
+	["6"] = { "00110", "01000", "10000", "11110", "10001", "10001", "01110" },
+	["7"] = { "11111", "00001", "00010", "00100", "01000", "01000", "01000" },
+	["8"] = { "01110", "10001", "10001", "01110", "10001", "10001", "01110" },
+	["9"] = { "01110", "10001", "10001", "01111", "00001", "00010", "01100" },
+	["-"] = { "00000", "00000", "00000", "11111", "00000", "00000", "00000" },
+	["."] = { "00000", "00000", "00000", "00000", "00000", "01100", "01100" },
+	[":"] = { "00000", "01100", "01100", "00000", "01100", "01100", "00000" },
+	["/"] = { "00000", "00001", "00010", "00100", "01000", "10000", "00000" },
+	["%"] = { "11000", "11001", "00010", "00100", "01000", "10011", "00011" },
+	["+"] = { "00000", "00100", "00100", "11111", "00100", "00100", "00000" },
+	["!"] = { "00100", "00100", "00100", "00100", "00100", "00000", "00100" },
+	["?"] = { "01110", "10001", "00001", "00010", "00100", "00000", "00100" },
+	["_"] = { "00000", "00000", "00000", "00000", "00000", "00000", "11111" },
+	[" "] = { "00000", "00000", "00000", "00000", "00000", "00000", "00000" },
+}
+
+-- Pre-compute lit dot coordinates once.
+local GLYPHS = {}
+for char, rows in pairs(GLYPH_ROWS) do
+	local points = {}
+	for y, row in ipairs(rows) do
+		for x = 1, 5 do
+			if string.sub(row, x, x) == "1" then
+				table.insert(points, { x - 1, y - 1 })
+			end
+		end
+	end
+	GLYPHS[char] = points
+end
+
+local DotText = {}
+DotText.__index = DotText
+
+function DotText.new(parent, opts)
+	opts = opts or {}
+	local self = setmetatable({}, DotText)
+	self.Dot = opts.Dot or 3
+	self.Gap = opts.Gap or 1
+	self.Color = opts.Color or Color3.new(1, 1, 1)
+	self.Text = nil
+	self.Width = 0
+	self._pool = {}
+	self.Frame = create("Frame", {
+		Name = "DotText",
+		BackgroundTransparency = 1,
+		AnchorPoint = opts.AnchorPoint or Vector2.new(0, 0),
+		Position = opts.Position or UDim2.new(),
+		Size = UDim2.fromOffset(0, 7 * (self.Dot + self.Gap) - self.Gap),
+		ZIndex = opts.ZIndex or 1,
+		Parent = parent,
+	})
+	self:SetText(opts.Text or "")
+	return self
+end
+
+function DotText:_dot(i)
+	local d = self._pool[i]
+	if not d then
+		d = create("Frame", {
+			BorderSizePixel = 0,
+			Size = UDim2.fromOffset(self.Dot, self.Dot),
+			BackgroundColor3 = self.Color,
+			ZIndex = self.Frame.ZIndex,
+			Parent = self.Frame,
+		})
+		if self.Dot >= 3 then
+			round(d)
+		end
+		self._pool[i] = d
+	end
+	d.Visible = true
+	return d
+end
+
+function DotText:SetText(text)
+	text = string.upper(tostring(text))
+	if text == self.Text then
+		return
+	end
+	self.Text = text
+	local step = self.Dot + self.Gap
+	local count, x = 0, 0
+	for char in string.gmatch(text, ".") do
+		for _, point in ipairs(GLYPHS[char] or GLYPHS["?"]) do
+			count = count + 1
+			self:_dot(count).Position = UDim2.fromOffset(x + point[1] * step, point[2] * step)
+		end
+		x = x + 6 * step
+	end
+	for i = count + 1, #self._pool do
+		self._pool[i].Visible = false
+	end
+	self.Width = math.max(0, x - step - self.Gap)
+	self.Frame.Size = UDim2.fromOffset(self.Width, 7 * step - self.Gap)
+end
+
+function DotText:SetColor(color)
+	if color == self.Color then
+		return
+	end
+	self.Color = color
+	for _, d in ipairs(self._pool) do
+		d.BackgroundColor3 = color
+	end
+end
+
+Dotframe.DotText = DotText
+
+--------------------------------------------------------------------------------
+-- Config files (Rayfield format: JSON of Flag = value, colours as {R,G,B})
+--------------------------------------------------------------------------------
+
+local ConfigExtension = ".rfld"
+local Config = {
+	Enabled = false,
+	Folder = "Dotframe/Configurations",
+	FileName = tostring(game.PlaceId),
+	Loading = false,
+	Queued = false,
+}
+
+local function packFlags()
+	local data = {}
+	for flag, el in pairs(Dotframe.Flags) do
+		local kind = el.Type
+		if kind == "ColorPicker" then
+			local c = el.Color
+			data[flag] = { R = c.R * 255, G = c.G * 255, B = c.B * 255 }
+		elseif kind == "Dropdown" then
+			data[flag] = el.CurrentOption
+		elseif kind == "Keybind" then
+			data[flag] = el.CurrentKeybind
+		elseif el.CurrentValue ~= nil then
+			data[flag] = el.CurrentValue
+		end
+	end
+	return HttpService:JSONEncode(data)
+end
+
+local function applyFlags(json)
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(json)
+	end)
+	if not ok or type(data) ~= "table" then
+		return false
+	end
+	Config.Loading = true
+	for flag, value in pairs(data) do
+		local el = Dotframe.Flags[flag]
+		if el and el.Set then
+			if el.Type == "ColorPicker" and type(value) == "table" then
+				value = Color3.fromRGB(value.R or 255, value.G or 255, value.B or 255)
+			end
+			local setOk, err = pcall(el.Set, el, value)
+			if not setOk then
+				warn("[Dotframe] Could not load flag " .. tostring(flag) .. ": " .. tostring(err))
+			end
+		end
+	end
+	Config.Loading = false
+	return true
+end
+
+local function mainConfigPath()
+	return Config.Folder .. "/" .. Config.FileName .. ConfigExtension
+end
+
+local function profileFolder()
+	return Config.Folder .. "/Profiles"
+end
+
+local function cleanName(name)
+	name = string.gsub(tostring(name or ""), "[^%w%-_ ]", "")
+	name = string.gsub(name, "^%s+", "")
+	name = string.gsub(name, "%s+$", "")
+	return name
+end
+
+function Dotframe:SaveConfiguration()
+	if not Config.Enabled or Config.Loading or not Dotframe:HasFileSystem() then
+		return false
+	end
+	ensureFolder(Config.Folder)
+	local ok, err = pcall(FS.write, mainConfigPath(), packFlags())
+	if not ok then
+		warn("[Dotframe] Save failed: " .. tostring(err))
+	end
+	return ok
+end
+
+-- Saves are coalesced: many changes in a short burst write the file once.
+local function queueSave()
+	if not Config.Enabled or Config.Loading or Config.Queued then
+		return
+	end
+	Config.Queued = true
+	task.delay(0.6, function()
+		Config.Queued = false
+		Dotframe:SaveConfiguration()
+	end)
+end
+
+function Dotframe:GetAutoload()
+	if not Dotframe:HasFileSystem() then
+		return nil
+	end
+	local path = profileFolder() .. "/autoload.txt"
+	local ok, exists = pcall(FS.isfile, path)
+	if ok and exists then
+		local readOk, name = pcall(FS.read, path)
+		if readOk and name and name ~= "" then
+			return name
+		end
+	end
+	return nil
+end
+
+function Dotframe:SetAutoload(name)
+	if not Dotframe:HasFileSystem() then
+		return false
+	end
+	ensureFolder(profileFolder())
+	local path = profileFolder() .. "/autoload.txt"
+	if name == nil or name == "" then
+		if FS.delfile then
+			pcall(FS.delfile, path)
+		else
+			pcall(FS.write, path, "")
+		end
+		return true
+	end
+	return (pcall(FS.write, path, cleanName(name)))
+end
+
+function Dotframe:SaveProfile(name)
+	name = cleanName(name)
+	if name == "" or not Dotframe:HasFileSystem() then
+		return false
+	end
+	ensureFolder(profileFolder())
+	return (pcall(FS.write, profileFolder() .. "/" .. name .. ConfigExtension, packFlags()))
+end
+
+function Dotframe:LoadProfile(name)
+	name = cleanName(name)
+	if name == "" or not Dotframe:HasFileSystem() then
+		return false
+	end
+	local path = profileFolder() .. "/" .. name .. ConfigExtension
+	local ok, exists = pcall(FS.isfile, path)
+	if not (ok and exists) then
+		return false
+	end
+	local readOk, json = pcall(FS.read, path)
+	if not readOk then
+		return false
+	end
+	local applied = applyFlags(json)
+	if applied then
+		queueSave()
+	end
+	return applied
+end
+
+function Dotframe:DeleteProfile(name)
+	name = cleanName(name)
+	if name == "" or not FS.delfile then
+		return false
+	end
+	local ok = pcall(FS.delfile, profileFolder() .. "/" .. name .. ConfigExtension)
+	if ok and Dotframe:GetAutoload() == name then
+		Dotframe:SetAutoload(nil)
+	end
+	return ok
+end
+
+function Dotframe:ListProfiles()
+	local names = {}
+	if not (FS.listfiles and FS.isfolder) then
+		return names
+	end
+	local okFolder, exists = pcall(FS.isfolder, profileFolder())
+	if not (okFolder and exists) then
+		return names
+	end
+	local ok, files = pcall(FS.listfiles, profileFolder())
+	if not ok or type(files) ~= "table" then
+		return names
+	end
+	for _, path in ipairs(files) do
+		local file = string.match(path, "([^/\\]+)$") or path
+		local name = string.match(file, "^(.+)%" .. ConfigExtension .. "$")
+		if name then
+			table.insert(names, name)
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+-- Same as Rayfield: call after creating your elements. Loads the autoload
+-- profile if one is set, otherwise the main config file.
+function Dotframe:LoadConfiguration()
+	if not Config.Enabled then
+		return false
+	end
+	if not Dotframe:HasFileSystem() then
+		warn("[Dotframe] ConfigurationSaving is on, but writefile/readfile are not available. Use Dotframe:SetFileAdapter.")
+		return false
+	end
+	local autoload = Dotframe:GetAutoload()
+	if autoload and Dotframe:LoadProfile(autoload) then
+		Dotframe:Notify({ Title = "Config loaded", Content = autoload, Duration = 3 })
+		return true
+	end
+	local ok, exists = pcall(FS.isfile, mainConfigPath())
+	if ok and exists then
+		local readOk, json = pcall(FS.read, mainConfigPath())
+		if readOk and applyFlags(json) then
+			Dotframe:Notify({ Title = "Config loaded", Content = Config.FileName, Duration = 3 })
+			return true
+		end
+	end
+	return false
+end
+
+--------------------------------------------------------------------------------
+-- Shared input: one InputBegan / InputEnded connection for every keybind.
+--------------------------------------------------------------------------------
+
+local Keybinds = {}
+local Listening = nil
+local Window -- the single window, like Rayfield
+
+local KEY_SHORT = {
+	LeftShift = "LSHIFT", RightShift = "RSHIFT", LeftControl = "LCTRL", RightControl = "RCTRL",
+	LeftAlt = "LALT", RightAlt = "RALT", Space = "SPACE", Return = "ENTER", Backspace = "BKSP",
+	CapsLock = "CAPS", Tab = "TAB", One = "1", Two = "2", Three = "3", Four = "4", Five = "5",
+	Six = "6", Seven = "7", Eight = "8", Nine = "9", Zero = "0", Insert = "INS", Delete = "DEL",
+}
+
+local function keyName(key)
+	if typeof(key) == "EnumItem" then
+		return key.Name
+	end
+	return tostring(key or "")
+end
+
+local function keyLabel(name)
+	if name == nil or name == "" then
+		return "NONE"
+	end
+	return KEY_SHORT[name] or string.upper(name)
+end
+
+--------------------------------------------------------------------------------
+-- Window
+--------------------------------------------------------------------------------
+
+local WIN_W, WIN_H, SIDEBAR, TOP = 700, 460, 64, 58
+
+local WindowClass = {}
+WindowClass.__index = WindowClass
+local Tab = {}
+Tab.__index = Tab
+
+local Widgets = {}
+
+local function attachDrag(handle, target, opts)
+	-- Drags `target` by `handle`. InputChanged is only connected during the gesture.
+	opts = opts or {}
+	local maid = opts.Maid
+	local conn = handle.InputBegan:Connect(function(input)
+		if not isPress(input) then
+			return
+		end
+		if opts.CanStart and not opts.CanStart(input) then
+			return
+		end
+		local gui = target:FindFirstAncestorWhichIsA("LayerCollector")
+		local startPos = input.Position
+		local absPos = target.AbsolutePosition
+		local absSize = target.AbsoluteSize
+		local anchor = target.AnchorPoint
+		local startX = absPos.X + absSize.X * anchor.X
+		local startY = absPos.Y + absSize.Y * anchor.Y
+		if opts.OnStart then
+			opts.OnStart()
+		end
+		local moveConn, endConn
+		moveConn = UserInputService.InputChanged:Connect(function(change)
+			if not isMove(change) then
+				return
+			end
+			if input.UserInputType == Enum.UserInputType.Touch and change.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			local view = gui and gui.AbsoluteSize or Vector2.new(1920, 1080)
+			local delta = change.Position - startPos
+			local keep = opts.Keep or 60
+			local x = math.clamp(startX + delta.X, keep - absSize.X * (1 - anchor.X), view.X - keep + absSize.X * anchor.X)
+			local y = math.clamp(startY + delta.Y, absSize.Y * anchor.Y, view.Y - keep + absSize.Y * anchor.Y)
+			target.Position = UDim2.fromOffset(x, y)
+		end)
+		endConn = UserInputService.InputEnded:Connect(function(ended)
+			if ended.UserInputType == input.UserInputType then
+				moveConn:Disconnect()
+				endConn:Disconnect()
+				if opts.OnEnd then
+					opts.OnEnd()
+				end
+			end
+		end)
+	end)
+	if maid then
+		maid:Give(conn)
+	end
+	return conn
+end
+
+function Dotframe:CreateWindow(settings)
+	assert(Window == nil, "[Dotframe] Only one window is supported. Call Dotframe:Destroy() first.")
+	settings = settings or {}
+
+	local self = setmetatable({}, WindowClass)
+	Window = self
+	Dotframe._window = self
+	self.Settings = settings
+	self.Name = settings.Name or "Dotframe"
+	self.ToggleKey = keyName(settings.ToggleUIKeybind or "K")
+	self.Visible = true
+	self.UserScale = 1
+	self._tabs = {}
+	self._maid = Maid.new()
+	self._scales = {}
+
+	if type(settings.Theme) == "string" and Themes[settings.Theme] then
+		for k, v in pairs(Themes[settings.Theme]) do
+			Theme[k] = v
+		end
+	elseif type(settings.Theme) == "table" then
+		for k, v in pairs(settings.Theme) do
+			Theme[k] = v
+		end
+	end
+	if type(settings.Transparency) == "number" then
+		Theme.BackgroundTransparency = math.clamp(settings.Transparency, 0, 0.95)
+	end
+
+	local cs = settings.ConfigurationSaving
+	if type(cs) == "table" and cs.Enabled then
+		Config.Enabled = true
+		if cs.FolderName and cs.FolderName ~= "" then
+			Config.Folder = cs.FolderName
+		end
+		if cs.FileName and cs.FileName ~= "" then
+			Config.FileName = cleanName(cs.FileName)
+		end
+		if Dotframe:HasFileSystem() then
+			ensureFolder(Config.Folder)
+		end
+	end
+
+	local parent = settings.Parent or LocalPlayer:WaitForChild("PlayerGui")
+
+	-- Three layers: window, widgets, notifications.
+	local gui = self._maid:Give(create("ScreenGui", {
+		Name = "Dotframe", ResetOnSpawn = false, DisplayOrder = 50,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = parent,
+	}))
+	local widgetGui = self._maid:Give(create("ScreenGui", {
+		Name = "DotframeWidgets", ResetOnSpawn = false, DisplayOrder = 60,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = parent,
+	}))
+	local notifyGui = self._maid:Give(create("ScreenGui", {
+		Name = "DotframeNotifications", ResetOnSpawn = false, DisplayOrder = 70,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = parent,
+	}))
+	self._gui, self._widgetGui, self._notifyGui = gui, widgetGui, notifyGui
+
+	-- Notifications stack, top centre.
+	local holder = create("Frame", {
+		Name = "Notifications", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 12),
+		Size = UDim2.new(0, 460, 1, -24), BackgroundTransparency = 1, Parent = notifyGui,
+	})
+	create("UIListLayout", {
+		Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		SortOrder = Enum.SortOrder.LayoutOrder, Parent = holder,
+	})
+	self._notifyHolder = holder
+
+	-- Main window
+	local main = create("Frame", {
+		Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(WIN_W, WIN_H), BorderSizePixel = 0, ClipsDescendants = true, Parent = gui,
+	})
+	round(main, UDim.new(0, 24))
+	themed(main, { BackgroundColor3 = "Background", BackgroundTransparency = "BackgroundTransparency" })
+	themed(create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Parent = main }),
+		{ Color = "Stroke", Transparency = "StrokeTransparency" })
+	local mainScale = create("UIScale", { Parent = main })
+	self._main, self._mainScale = main, mainScale
+
+	-- Sidebar
+	local sidebar = create("Frame", { Name = "Sidebar", Size = UDim2.new(0, SIDEBAR, 1, 0), BackgroundTransparency = 1, Parent = main })
+	themed(create("Frame", { Size = UDim2.new(0, 1, 1, -32), Position = UDim2.new(1, 0, 0, 16), BorderSizePixel = 0, Parent = sidebar }),
+		{ BackgroundColor3 = "Stroke", BackgroundTransparency = "StrokeTransparency" })
+	local logo = create("Frame", {
+		Size = UDim2.fromOffset(38, 38), AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 16),
+		BorderSizePixel = 0, Parent = sidebar,
+	})
+	round(logo, UDim.new(0, 12))
+	local logoText = DotText.new(logo, {
+		Text = string.sub(self.Name, 1, 1), Dot = 3, Gap = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	})
+	paint(function()
+		logo.BackgroundColor3 = Theme.Active
+		logoText:SetColor(Theme.OnActive)
+	end)
+
+	local tabList = create("ScrollingFrame", {
+		Name = "Tabs", Position = UDim2.fromOffset(0, 70), Size = UDim2.new(1, 0, 1, -80),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
+		CanvasSize = UDim2.new(), ScrollingDirection = Enum.ScrollingDirection.Y, Parent = sidebar,
+	})
+	local indicator = create("Frame", {
+		Name = "Indicator", Size = UDim2.fromOffset(40, 40), AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 0), BorderSizePixel = 0, Visible = false, ZIndex = 1, Parent = tabList,
+	})
+	round(indicator, UDim.new(0, 12))
+	themed(indicator, { BackgroundColor3 = "Active" })
+	self._tabList, self._indicator = tabList, indicator
+
+	-- Content
+	local contentFrame = create("Frame", {
+		Name = "Content", Position = UDim2.fromOffset(SIDEBAR + 1, 0), Size = UDim2.new(1, -(SIDEBAR + 1), 1, 0),
+		BackgroundTransparency = 1, Parent = main,
+	})
+	local topbar = create("Frame", { Name = "Topbar", Size = UDim2.new(1, 0, 0, TOP), BackgroundTransparency = 1, Parent = contentFrame })
+	local title = DotText.new(topbar, { Text = "", Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 20, 0.5, 0) })
+	local caret = create("Frame", {
+		Size = UDim2.fromOffset(9, 27), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 26, 0.5, 0),
+		BorderSizePixel = 0, Parent = topbar,
+	})
+	paint(function()
+		title:SetColor(Theme.Text)
+		caret.BackgroundColor3 = Theme.Accent
+	end)
+	Anim.loop(caret, { BackgroundTransparency = 1 }, 0.55)
+	self._title, self._caret = title, caret
+
+	local search = create("TextBox", {
+		Name = "Search", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -60, 0.5, 0),
+		Size = UDim2.fromOffset(160, 32), Text = "", PlaceholderText = "Search", ClearTextOnFocus = false,
+		FontFace = FONT_UI, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0, Parent = topbar,
+	})
+	round(search, UDim.new(0, 10))
+	padding(search, 0, 10, 0, 12)
+	themed(search, {
+		BackgroundColor3 = "Field", BackgroundTransparency = "FieldTransparency",
+		TextColor3 = "Text", PlaceholderColor3 = "SubText",
+	})
+	self._search = search
+	self._maid:Give(search:GetPropertyChangedSignal("Text"):Connect(function()
+		if self._current then
+			self._current:_refresh()
+		end
+	end))
+
+	local hide = create("TextButton", {
+		Name = "Hide", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -18, 0.5, 0),
+		Size = UDim2.fromOffset(30, 30), Text = "", AutoButtonColor = false, BorderSizePixel = 0, Parent = topbar,
+	})
+	round(hide)
+	local bar1 = create("Frame", { Size = UDim2.fromOffset(12, 2), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Rotation = 45, BorderSizePixel = 0, Parent = hide })
+	local bar2 = create("Frame", { Size = UDim2.fromOffset(12, 2), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Rotation = -45, BorderSizePixel = 0, Parent = hide })
+	themed(hide, { BackgroundColor3 = "Field", BackgroundTransparency = "FieldTransparency" })
+	themed(bar1, { BackgroundColor3 = "Text" })
+	themed(bar2, { BackgroundColor3 = "Text" })
+	self._maid:Give(hide.Activated:Connect(function()
+		self:SetVisibility(false)
+		Dotframe:Notify({ Title = "Menu hidden", Content = "Press " .. keyLabel(self.ToggleKey) .. " to open", Duration = 3 })
+	end))
+
+	attachDrag(topbar, main, {
+		Maid = self._maid,
+		CanStart = function(input)
+			return not inside(search, input.Position) and not inside(hide, input.Position)
+		end,
+	})
+
+	self._pages = create("Frame", {
+		Name = "Pages", Position = UDim2.fromOffset(0, TOP), Size = UDim2.new(1, 0, 1, -TOP),
+		BackgroundTransparency = 1, ClipsDescendants = true, Parent = contentFrame,
+	})
+
+	-- Touch devices get a draggable button to reopen the menu.
+	if UserInputService.TouchEnabled then
+		local openBtn = create("TextButton", {
+			Name = "OpenMenu", Size = UDim2.fromOffset(52, 52), Position = UDim2.new(0, 16, 0.5, -26),
+			Text = "", AutoButtonColor = false, BorderSizePixel = 0, Parent = widgetGui,
+		})
+		round(openBtn)
+		local openDots = DotText.new(openBtn, { Text = string.sub(self.Name, 1, 1), Dot = 3, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
+		paint(function()
+			openBtn.BackgroundColor3 = Theme.Active
+			openDots:SetColor(Theme.OnActive)
+		end)
+		local moved = false
+		attachDrag(openBtn, openBtn, { Maid = self._maid, Keep = 52, OnStart = function() moved = false end })
+		self._maid:Give(openBtn:GetPropertyChangedSignal("Position"):Connect(function() moved = true end))
+		self._maid:Give(openBtn.Activated:Connect(function()
+			if not moved then
+				self:SetVisibility(not self.Visible)
+			end
+			moved = false
+		end))
+	end
+
+	-- Global keyboard handling (UI toggle, keybinds, rebinding).
+	self._maid:Give(UserInputService.InputBegan:Connect(function(input, processed)
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+		local name = input.KeyCode.Name
+		if Listening then
+			local kb = Listening
+			Listening = nil
+			if name ~= "Escape" then
+				kb:Set(name)
+			else
+				kb:_paint()
+			end
+			return
+		end
+		if processed then
+			return
+		end
+		if name == self.ToggleKey then
+			self:SetVisibility(not self.Visible)
+		end
+		for _, kb in ipairs(Keybinds) do
+			if kb.CurrentKeybind == name then
+				kb:_fire(true)
+			end
+		end
+	end))
+	self._maid:Give(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+		local name = input.KeyCode.Name
+		for _, kb in ipairs(Keybinds) do
+			if kb.CurrentKeybind == name and kb.HoldToInteract and kb._holding then
+				kb:_fire(false)
+			end
+		end
+	end))
+
+	-- Fit small screens: scale the window down, never up past the user's choice.
+	local function fit()
+		local view = gui.AbsoluteSize
+		if view.X <= 0 then
+			return
+		end
+		local auto = math.min(1, (view.X - 24) / WIN_W, (view.Y - 24) / WIN_H)
+		mainScale.Scale = math.max(0.45, auto) * self.UserScale
+		for _, s in ipairs(self._scales) do
+			s.Scale = self.UserScale
+		end
+	end
+	self._fit = fit
+	self._maid:Give(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit))
+	fit()
+
+	-- Loading screen, then the window springs in.
+	self:_intro(settings.LoadingTitle or self.Name, settings.LoadingSubtitle or "")
+	return self
+end
+
+function WindowClass:_intro(titleText, subtitle)
+	local main, scale = self._main, self._mainScale
+	local target = scale.Scale
+	if Anim.Reduce then
+		return
+	end
+	local overlay = create("CanvasGroup", {
+		Name = "Loading", Size = UDim2.fromScale(1, 1), BorderSizePixel = 0, ZIndex = 50, Parent = main,
+	})
+	themed(overlay, { BackgroundColor3 = "Background" })
+	local dots = DotText.new(overlay, { Text = titleText, Dot = 4, Gap = 2, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -16), ZIndex = 51 })
+	dots:SetColor(Theme.Text)
+	label(overlay, subtitle, 13, FONT_MONO, {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.5, 26), Size = UDim2.fromOffset(400, 18),
+		TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = Theme.SubText, ZIndex = 51,
+	})
+	local bar = create("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.5, 56), Size = UDim2.fromOffset(12 * 10 - 4, 6), BackgroundTransparency = 1, ZIndex = 51, Parent = overlay })
+	local barDots = {}
+	for i = 1, 12 do
+		local d = create("Frame", { Size = UDim2.fromOffset(6, 6), Position = UDim2.fromOffset((i - 1) * 10, 0), BorderSizePixel = 0, BackgroundColor3 = Theme.Track, BackgroundTransparency = 0.6, ZIndex = 52, Parent = bar })
+		round(d)
+		barDots[i] = d
+	end
+	scale.Scale = target * 0.92
+	Anim.spring(scale, { Scale = target }, 0.6)
+	task.spawn(function()
+		for i = 1, 12 do
+			Anim.to(barDots[i], { BackgroundColor3 = (i == 12) and Theme.Accent or Theme.Text, BackgroundTransparency = 0 }, 0.15)
+			task.wait(0.06)
+		end
+		task.wait(0.25)
+		Anim.to(overlay, { GroupTransparency = 1 }, 0.35)
+		task.wait(0.4)
+		overlay:Destroy()
+	end)
+end
+
+function WindowClass:SetVisibility(visible)
+	visible = visible and true or false
+	if visible == self.Visible then
+		return
+	end
+	self.Visible = visible
+	local main, scale = self._main, self._mainScale
+	local view = self._gui.AbsoluteSize
+	local target = math.max(0.45, math.min(1, (view.X - 24) / WIN_W, (view.Y - 24) / WIN_H)) * self.UserScale
+	if visible then
+		main.Visible = true
+		scale.Scale = target * 0.9
+		Anim.spring(scale, { Scale = target }, 0.5)
+	else
+		Anim.to(scale, { Scale = target * 0.9 }, 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		task.delay(Anim.Reduce and 0 or 0.18, function()
+			if not self.Visible then
+				main.Visible = false
+				scale.Scale = target
+			end
+		end)
+	end
+end
+
+function WindowClass:IsVisible()
+	return self.Visible
+end
+
+function Dotframe:SetVisibility(visible)
+	if Window then
+		Window:SetVisibility(visible)
+	end
+end
+
+function Dotframe:IsVisible()
+	return Window ~= nil and Window.Visible
+end
+
+-- Rayfield calls this with a dot: Window.ModifyTheme("Ocean"). Both forms work.
+function WindowClass.ModifyTheme(a, b)
+	local theme = (getmetatable(a) == WindowClass) and b or a
+	local base = theme
+	if type(theme) == "string" then
+		base = Themes[theme]
+		if not base then
+			warn("[Dotframe] Unknown theme: " .. theme)
+			return
+		end
+	end
+	if type(base) ~= "table" then
+		return
+	end
+	local keepAccent = Theme._customAccent
+	local keepTransparency = Theme._customTransparency
+	for k, v in pairs(base) do
+		Theme[k] = v
+	end
+	if keepAccent then
+		Theme.Accent = keepAccent
+		Theme._customAccent = keepAccent
+	end
+	if keepTransparency then
+		Theme.BackgroundTransparency = keepTransparency
+		Theme._customTransparency = keepTransparency
+	end
+	repaint()
+end
+
+function Dotframe:ModifyTheme(theme)
+	WindowClass.ModifyTheme(theme)
+end
+
+function WindowClass:SetAccent(color)
+	Theme.Accent = color
+	Theme._customAccent = color
+	repaint()
+end
+
+function WindowClass:SetTransparency(value)
+	Theme.BackgroundTransparency = math.clamp(value, 0, 0.95)
+	Theme._customTransparency = Theme.BackgroundTransparency
+	repaint()
+end
+
+function WindowClass:SetScale(value)
+	self.UserScale = math.clamp(value, 0.6, 1.5)
+	self._fit()
+end
+
+function WindowClass:SetReduceMotion(on)
+	Anim.Reduce = on and true or false
+end
+
+function WindowClass:_typeTitle(text)
+	self._titleToken = (self._titleToken or 0) + 1
+	local token = self._titleToken
+	local title, caret = self._title, self._caret
+	local function place()
+		caret.Position = UDim2.new(0, 20 + title.Width + 8, 0.5, 0)
+	end
+	if Anim.Reduce then
+		title:SetText(text)
+		place()
+		return
+	end
+	task.spawn(function()
+		for i = 1, #text do
+			if self._titleToken ~= token then
+				return
+			end
+			title:SetText(string.sub(text, 1, i))
+			place()
+			task.wait(0.03)
+		end
+	end)
+end
+
+function WindowClass:_select(tab)
+	if self._current == tab then
+		return
+	end
+	local previous = self._current
+	self._current = tab
+	if previous then
+		previous._page.Visible = false
+	end
+	self._search.Text = ""
+	tab._page.Visible = true
+	tab._page.Position = UDim2.fromOffset(0, 14)
+	Anim.to(tab._page, { Position = UDim2.fromOffset(0, 0) }, 0.45)
+	self._indicator.Visible = true
+	Anim.spring(self._indicator, { Position = UDim2.new(0.5, 0, 0, tab._button.Position.Y.Offset) }, 0.5)
+	self:_typeTitle(string.upper(tab.Name))
+	for _, t in ipairs(self._tabs) do
+		t:_paintButton()
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Tabs
+--------------------------------------------------------------------------------
+
+local function isAssetIcon(icon)
+	if type(icon) == "number" then
+		return icon ~= 0
+	end
+	return type(icon) == "string" and string.find(icon, "rbxasset") ~= nil
+end
+
+local function assetUrl(icon)
+	if type(icon) == "number" then
+		return "rbxassetid://" .. icon
+	end
+	return icon
+end
+
+function WindowClass:CreateTab(name, icon)
+	local tab = setmetatable({}, Tab)
+	tab.Name = name or "Tab"
+	tab._window = self
+	tab._elements = {}
+	tab._order = 0
+	table.insert(self._tabs, tab)
+	local index = #self._tabs
+
+	local page = create("ScrollingFrame", {
+		Name = tab.Name, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 3, ScrollingDirection = Enum.ScrollingDirection.Y,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false, Parent = self._pages,
+	})
+	themed(page, { ScrollBarImageColor3 = "SubText" })
+	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = page })
+	padding(page, 2, 18, 20, 18)
+	tab._page = page
+
+	local button = create("TextButton", {
+		Name = tab.Name, Size = UDim2.fromOffset(40, 40), AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, (index - 1) * 48), BackgroundTransparency = 1, Text = "",
+		AutoButtonColor = false, ZIndex = 2, Parent = self._tabList,
+	})
+	tab._button = button
+	local image, dots
+	if isAssetIcon(icon) then
+		image = create("ImageLabel", {
+			Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			BackgroundTransparency = 1, Image = assetUrl(icon), ZIndex = 3, Parent = button,
+		})
+	else
+		dots = DotText.new(button, { Text = string.sub(tab.Name, 1, 1), Dot = 2, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 3 })
+	end
+	function tab._paintButton()
+		local active = self._current == tab
+		local color = active and Theme.OnActive or Theme.SubText
+		if image then
+			image.ImageColor3 = color
+		else
+			dots:SetColor(color)
+		end
+	end
+	paint(tab._paintButton)
+	self._tabList.CanvasSize = UDim2.fromOffset(0, index * 48)
+	self._maid:Give(button.Activated:Connect(function()
+		self:_select(tab)
+	end))
+	if index == 1 then
+		self:_select(tab)
+	end
+	return tab
+end
+
+function Tab:_nextOrder()
+	self._order = self._order + 1
+	return self._order
+end
+
+function Tab:_row(height, kind)
+	local row = create("Frame", {
+		Name = kind, Size = UDim2.new(1, 0, 0, height), BorderSizePixel = 0,
+		LayoutOrder = self:_nextOrder(), Parent = self._page,
+	})
+	round(row, UDim.new(0, 14))
+	themed(row, { BackgroundColor3 = "Surface", BackgroundTransparency = "SurfaceTransparency" })
+	return row
+end
+
+function Tab:_hover(row, hitbox)
+	local over = false
+	local function apply()
+		if over then
+			Anim.to(row, { BackgroundColor3 = Theme.SurfaceHover, BackgroundTransparency = Theme.SurfaceHoverTransparency }, 0.15)
+		else
+			Anim.to(row, { BackgroundColor3 = Theme.Surface, BackgroundTransparency = Theme.SurfaceTransparency }, 0.2)
+		end
+	end
+	local maid = self._window._maid
+	maid:Give((hitbox or row).MouseEnter:Connect(function() over = true apply() end))
+	maid:Give((hitbox or row).MouseLeave:Connect(function() over = false apply() end))
+end
+
+function Tab:_register(el, row, searchText)
+	el._row = row
+	el._tab = self
+	el._search = string.lower(searchText or "")
+	el._section = self._section
+	el._changed = Signal.new()
+	table.insert(self._elements, el)
+	if self._section then
+		table.insert(self._section._items, el)
+	end
+	if el.Flag then
+		Dotframe.Flags[el.Flag] = el
+	end
+	el.SetVisible = function(_, visible)
+		el._hidden = not visible
+		self:_refresh()
+	end
+	el.Destroy = function()
+		row:Destroy()
+		for i, e in ipairs(self._elements) do
+			if e == el then
+				table.remove(self._elements, i)
+				break
+			end
+		end
+		if el.Flag and Dotframe.Flags[el.Flag] == el then
+			Dotframe.Flags[el.Flag] = nil
+		end
+	end
+	self:_refresh()
+end
+
+-- Applies search text, collapsed sections and SetVisible to every row.
+function Tab:_refresh()
+	local query = ""
+	if self._window._current == self then
+		query = string.lower(self._window._search.Text)
+	end
+	local sectionHits = {}
+	for _, el in ipairs(self._elements) do
+		if el.Type == "Section" then
+			el._row.Visible = true
+		else
+			local match = query == "" or string.find(el._search, query, 1, true) ~= nil
+			local collapsed = el._section and el._section._collapsed and query == ""
+			el._row.Visible = match and not collapsed and not el._hidden
+			if match and el._section then
+				sectionHits[el._section] = true
+			end
+		end
+	end
+	if query ~= "" then
+		for _, el in ipairs(self._elements) do
+			if el.Type == "Section" then
+				el._row.Visible = sectionHits[el] == true
+			end
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Elements
+--------------------------------------------------------------------------------
+
+function Tab:CreateSection(name)
+	local section = { Type = "Section", Name = name, _items = {}, _collapsed = false }
+	local row = create("TextButton", {
+		Name = "Section", Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "",
+		AutoButtonColor = false, LayoutOrder = self:_nextOrder(), Parent = self._page,
+	})
+	local text = label(row, string.upper(name or ""), 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(6, 4), Size = UDim2.new(1, -40, 1, -4) })
+	local sign = label(row, "-", 14, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -6, 0, 4), Size = UDim2.new(0, 20, 1, -4), TextXAlignment = Enum.TextXAlignment.Right })
+	paint(function()
+		text.TextColor3 = Theme.SubText
+		sign.TextColor3 = Theme.SubText
+	end)
+	local tab = self
+	self._section = section
+	tab:_register(section, row, name)
+	self._window._maid:Give(row.Activated:Connect(function()
+		section._collapsed = not section._collapsed
+		sign.Text = section._collapsed and "+" or "-"
+		tab:_refresh()
+	end))
+	function section:Set(newName)
+		section.Name = newName
+		text.Text = string.upper(newName)
+	end
+	return section
+end
+
+function Tab:CreateDivider()
+	local divider = { Type = "Divider" }
+	local row = create("Frame", { Name = "Divider", Size = UDim2.new(1, 0, 0, 9), BackgroundTransparency = 1, LayoutOrder = self:_nextOrder(), Parent = self._page })
+	local line = create("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, Parent = row })
+	themed(line, { BackgroundColor3 = "Stroke", BackgroundTransparency = "StrokeTransparency" })
+	self:_register(divider, row, "")
+	function divider:Set(visible)
+		divider:SetVisible(visible)
+	end
+	return divider
+end
+
+function Tab:CreateLabel(text, icon, color, ignoreTheme)
+	local lbl = { Type = "Label", Text = text }
+	local row = self:_row(40, "Label")
+	local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.5, 0), BorderSizePixel = 0, Parent = row })
+	round(dot)
+	local img
+	if isAssetIcon(icon) then
+		dot.Visible = false
+		img = create("ImageLabel", { Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0), BackgroundTransparency = 1, Image = assetUrl(icon), Parent = row })
+	end
+	local t = label(row, text, 14, FONT_UI, { Position = UDim2.fromOffset(34, 0), Size = UDim2.new(1, -48, 1, 0) })
+	local custom = color
+	paint(function()
+		t.TextColor3 = (custom and ignoreTheme) and custom or Theme.Text
+		dot.BackgroundColor3 = custom or Theme.SubText
+		if img then
+			img.ImageColor3 = custom or Theme.Text
+		end
+	end)
+	self:_register(lbl, row, text)
+	function lbl:Set(newText, newIcon, newColor)
+		lbl.Text = newText
+		t.Text = newText
+		lbl._search = string.lower(newText or "")
+		if newColor then
+			custom = newColor
+		end
+		if newIcon and img then
+			img.Image = assetUrl(newIcon)
+		end
+		t.TextColor3 = (custom and ignoreTheme) and custom or Theme.Text
+		dot.BackgroundColor3 = custom or Theme.SubText
+	end
+	return lbl
+end
+
+function Tab:CreateParagraph(s)
+	s = s or {}
+	s.Type = "Paragraph"
+	local row = self:_row(0, "Paragraph")
+	row.AutomaticSize = Enum.AutomaticSize.Y
+	padding(row, 12, 14, 12, 14)
+	create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = row })
+	local titleL = label(row, s.Title or "", 14, FONT_BOLD, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1 })
+	local body = label(row, s.Content or "", 13, FONT_UI, {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+		TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 2,
+	})
+	paint(function()
+		titleL.TextColor3 = Theme.Text
+		body.TextColor3 = Theme.SubText
+	end)
+	self:_register(s, row, (s.Title or "") .. " " .. (s.Content or ""))
+	function s:Set(newSettings)
+		s.Title = newSettings.Title or s.Title
+		s.Content = newSettings.Content or s.Content
+		titleL.Text = s.Title or ""
+		body.Text = s.Content or ""
+	end
+	return s
+end
+
+function Tab:CreateButton(s)
+	s = s or {}
+	s.Type = "Button"
+	local row = self:_row(44, "Button")
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -60, 1, 0) })
+	local pill = create("Frame", { Size = UDim2.fromOffset(28, 28), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), BorderSizePixel = 0, Parent = row })
+	round(pill)
+	local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BorderSizePixel = 0, Parent = pill })
+	round(dot)
+	paint(function()
+		name.TextColor3 = Theme.Text
+		pill.BackgroundColor3 = Theme.Field
+		pill.BackgroundTransparency = Theme.FieldTransparency
+		dot.BackgroundColor3 = Theme.Accent
+	end)
+	self:_hover(row, hit)
+	self:_register(s, row, s.Name)
+	self._window._maid:Give(hit.Activated:Connect(function()
+		press(row)
+		dot.Size = UDim2.fromOffset(14, 14)
+		Anim.spring(dot, { Size = UDim2.fromOffset(8, 8) }, 0.4)
+		safeCall(s.Callback)
+	end))
+	function s:Set(newName)
+		s.Name = newName
+		name.Text = newName
+		s._search = string.lower(newName)
+	end
+	return s
+end
+
+local function addPin(el)
+	function el:Pin(opts)
+		opts = opts or {}
+		local widgetType = (el.Type == "Toggle") and "QuickToggles" or "Keybinds"
+		return Dotframe:CreateWidget({
+			Type = widgetType, Name = opts.Name or el.Name, Elements = { el },
+			Position = opts.Position, Flag = opts.Flag, Draggable = opts.Draggable,
+		})
+	end
+end
+
+function Tab:CreateToggle(s)
+	s = s or {}
+	s.Type = "Toggle"
+	s.CurrentValue = s.CurrentValue and true or false
+	local row = self:_row(44, "Toggle")
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -80, 1, 0) })
+	local track = create("Frame", { Size = UDim2.fromOffset(42, 26), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), BorderSizePixel = 0, Parent = row })
+	round(track)
+	local knob = create("Frame", { Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), BorderSizePixel = 0, Parent = track })
+	round(knob)
+
+	function s._paint()
+		local on = s.CurrentValue
+		name.TextColor3 = Theme.Text
+		Anim.to(track, {
+			BackgroundColor3 = on and Theme.Accent or Theme.Track,
+			BackgroundTransparency = on and 0 or Theme.TrackTransparency,
+		}, 0.25)
+		Anim.to(knob, { BackgroundColor3 = on and Theme.KnobOn or Theme.Knob }, 0.25)
+		Anim.spring(knob, { Position = UDim2.new(0, on and 19 or 3, 0.5, 0) }, 0.4)
+	end
+	paint(s._paint)
+	self:_hover(row, hit)
+	self:_register(s, row, s.Name)
+	addPin(s)
+
+	function s:Set(value)
+		s.CurrentValue = value and true or false
+		s._paint()
+		safeCall(s.Callback, s.CurrentValue)
+		s._changed:Fire(s.CurrentValue)
+		queueSave()
+	end
+	self._window._maid:Give(hit.Activated:Connect(function()
+		press(row)
+		s:Set(not s.CurrentValue)
+	end))
+	return s
+end
+
+local function decimalsOf(increment)
+	local text = tostring(increment)
+	local dot = string.find(text, "%.")
+	return dot and (#text - dot) or 0
+end
+
+function Tab:CreateSlider(s)
+	s = s or {}
+	s.Type = "Slider"
+	s.Range = s.Range or { 0, 100 }
+	s.Increment = s.Increment or 1
+	local min, max, inc = s.Range[1], s.Range[2], s.Increment
+	local decimals = decimalsOf(inc)
+	local function snap(v)
+		v = math.clamp(tonumber(v) or min, min, max)
+		v = min + math.floor((v - min) / inc + 0.5) * inc
+		v = math.clamp(v, min, max)
+		return tonumber(string.format("%." .. decimals .. "f", v))
+	end
+	s.CurrentValue = snap(s.CurrentValue or min)
+
+	local row = self:_row(62, "Slider")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -150, 0, 22) })
+	local value = label(row, "", 13, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 8), Size = UDim2.new(0, 130, 0, 22), TextXAlignment = Enum.TextXAlignment.Right })
+	local hit = create("TextButton", { Position = UDim2.new(0, 6, 0, 32), Size = UDim2.new(1, -12, 0, 26), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local track = create("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.new(1, -16, 0, 4), BorderSizePixel = 0, Parent = hit })
+	round(track)
+	local fill = create("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0, Parent = track })
+	round(fill)
+	local knob = create("Frame", { Size = UDim2.fromOffset(18, 18), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), BorderSizePixel = 0, ZIndex = 2, Parent = track })
+	round(knob)
+	local knobScale = create("UIScale", { Parent = knob })
+
+	local function alpha()
+		if max == min then
+			return 0
+		end
+		return (s.CurrentValue - min) / (max - min)
+	end
+	local function show(animated)
+		local a = alpha()
+		local t = animated and 0.25 or 0
+		Anim.to(fill, { Size = UDim2.fromScale(a, 1) }, t)
+		Anim.to(knob, { Position = UDim2.fromScale(a, 0.5) }, t)
+		value.Text = string.format("%." .. decimals .. "f", s.CurrentValue) .. (s.Suffix and (" " .. s.Suffix) or "")
+	end
+	paint(function()
+		name.TextColor3 = Theme.Text
+		value.TextColor3 = Theme.Text
+		track.BackgroundColor3 = Theme.Track
+		track.BackgroundTransparency = Theme.TrackTransparency
+		fill.BackgroundColor3 = Theme.Accent
+		knob.BackgroundColor3 = Theme.Knob
+		show(false)
+	end)
+	self:_hover(row)
+	self:_register(s, row, s.Name)
+
+	function s:Set(v)
+		local new = snap(v)
+		s.CurrentValue = new
+		show(true)
+		safeCall(s.Callback, new)
+		s._changed:Fire(new)
+		queueSave()
+	end
+
+	local function fromInput(x)
+		local a = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+		local new = snap(min + a * (max - min))
+		if new ~= s.CurrentValue then
+			s.CurrentValue = new
+			show(false)
+			safeCall(s.Callback, new)
+			s._changed:Fire(new)
+			queueSave()
+		end
+	end
+
+	self._window._maid:Give(hit.InputBegan:Connect(function(input)
+		if not isPress(input) then
+			return
+		end
+		Anim.spring(knobScale, { Scale = 1.25 }, 0.3)
+		fromInput(input.Position.X)
+		local moveConn, endConn
+		moveConn = UserInputService.InputChanged:Connect(function(change)
+			if isMove(change) then
+				fromInput(change.Position.X)
+			end
+		end)
+		endConn = UserInputService.InputEnded:Connect(function(ended)
+			if ended.UserInputType == input.UserInputType then
+				moveConn:Disconnect()
+				endConn:Disconnect()
+				Anim.spring(knobScale, { Scale = 1 }, 0.3)
+			end
+		end)
+	end))
+	return s
+end
+
+function Tab:CreateInput(s)
+	s = s or {}
+	s.Type = "Input"
+	s.CurrentValue = s.CurrentValue or ""
+	local row = self:_row(48, "Input")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -220, 1, 0) })
+	local box = create("TextBox", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(190, 32),
+		Text = s.CurrentValue, PlaceholderText = s.PlaceholderText or "", ClearTextOnFocus = false,
+		FontFace = FONT_UI, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right,
+		TextTruncate = Enum.TextTruncate.AtEnd, BorderSizePixel = 0, Parent = row,
+	})
+	round(box, UDim.new(0, 10))
+	padding(box, 0, 12, 0, 12)
+	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1.5, Transparency = 1, Parent = box })
+	paint(function()
+		name.TextColor3 = Theme.Text
+		box.BackgroundColor3 = Theme.Field
+		box.BackgroundTransparency = Theme.FieldTransparency
+		box.TextColor3 = Theme.Text
+		box.PlaceholderColor3 = Theme.SubText
+		stroke.Color = Theme.Accent
+	end)
+	self:_register(s, row, s.Name)
+	local maid = self._window._maid
+	maid:Give(box.Focused:Connect(function()
+		Anim.to(stroke, { Transparency = 0 }, 0.2)
+	end))
+	maid:Give(box.FocusLost:Connect(function()
+		Anim.to(stroke, { Transparency = 1 }, 0.2)
+		s.CurrentValue = box.Text
+		safeCall(s.Callback, box.Text)
+		s._changed:Fire(box.Text)
+		if s.RemoveTextAfterFocusLost then
+			box.Text = ""
+		end
+		queueSave()
+	end))
+	function s:Set(text)
+		text = tostring(text or "")
+		box.Text = text
+		s.CurrentValue = text
+		safeCall(s.Callback, text)
+		s._changed:Fire(text)
+		queueSave()
+	end
+	return s
+end
+
+function Tab:CreateDropdown(s)
+	s = s or {}
+	s.Type = "Dropdown"
+	s.Name = s.Name or "Dropdown"
+	s.Options = s.Options or {}
+	if type(s.CurrentOption) == "string" then
+		s.CurrentOption = { s.CurrentOption }
+	end
+	s.CurrentOption = s.CurrentOption or {}
+	if not s.MultipleOptions and #s.CurrentOption > 1 then
+		s.CurrentOption = { s.CurrentOption[1] }
+	end
+
+	local HEAD, ITEM, MAXSHOW = 44, 34, 6
+	local row = self:_row(HEAD, "Dropdown")
+	row.ClipsDescendants = true
+	local head = create("TextButton", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0.5, -14, 1, 0) })
+	local current = label(head, "", 13, FONT_UI, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -36, 0, 0), Size = UDim2.new(0.5, -36, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+	local sign = label(head, "+", 15, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 0), Size = UDim2.new(0, 20, 1, 0), TextXAlignment = Enum.TextXAlignment.Center })
+	local list = create("ScrollingFrame", {
+		Position = UDim2.fromOffset(6, HEAD), Size = UDim2.new(1, -12, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 2, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = row,
+	})
+	create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+	local open = false
+	local optionRows = {}
+
+	local function isSelected(option)
+		return table.find(s.CurrentOption, option) ~= nil
+	end
+	local function summary()
+		local n = #s.CurrentOption
+		if n == 0 then
+			return "None"
+		elseif n == 1 then
+			return tostring(s.CurrentOption[1])
+		elseif n <= 2 then
+			return table.concat(s.CurrentOption, ", ")
+		end
+		return n .. " selected"
+	end
+	local function paintOptions()
+		for _, o in ipairs(optionRows) do
+			local sel = isSelected(o.option)
+			o.text.TextColor3 = Theme.Text
+			o.dot.BackgroundColor3 = Theme.Accent
+			Anim.to(o.dot, { BackgroundTransparency = sel and 0 or 1 }, 0.2)
+			o.button.BackgroundColor3 = Theme.Field
+			o.button.BackgroundTransparency = sel and Theme.FieldTransparency or 1
+		end
+		current.Text = summary()
+	end
+	local function height()
+		if not open then
+			return HEAD
+		end
+		return HEAD + math.min(#optionRows, MAXSHOW) * (ITEM + 2) + 8
+	end
+	local function layout(animated)
+		local h = height()
+		Anim.to(row, { Size = UDim2.new(1, 0, 0, h) }, animated and 0.35 or 0)
+		list.Size = UDim2.new(1, -12, 0, math.max(0, h - HEAD - 6))
+		sign.Text = open and "-" or "+"
+	end
+
+	local tab = self
+	local maid = self._window._maid
+	local function build()
+		for _, o in ipairs(optionRows) do
+			o.button:Destroy()
+		end
+		optionRows = {}
+		for i, option in ipairs(s.Options) do
+			local b = create("TextButton", { Size = UDim2.new(1, 0, 0, ITEM), Text = "", AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = i, Parent = list })
+			round(b, UDim.new(0, 10))
+			local text = label(b, tostring(option), 13, FONT_UI, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -40, 1, 0) })
+			local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), BorderSizePixel = 0, Parent = b })
+			round(dot)
+			local o = { option = option, button = b, text = text, dot = dot }
+			table.insert(optionRows, o)
+			b.Activated:Connect(function()
+				if s.MultipleOptions then
+					local idx = table.find(s.CurrentOption, option)
+					if idx then
+						table.remove(s.CurrentOption, idx)
+					else
+						table.insert(s.CurrentOption, option)
+					end
+				else
+					s.CurrentOption = { option }
+					open = false
+					layout(true)
+				end
+				paintOptions()
+				safeCall(s.Callback, s.CurrentOption)
+				s._changed:Fire(s.CurrentOption)
+				queueSave()
+			end)
+		end
+		paintOptions()
+		layout(false)
+	end
+
+	paint(function()
+		name.TextColor3 = Theme.Text
+		current.TextColor3 = Theme.SubText
+		sign.TextColor3 = Theme.SubText
+		list.ScrollBarImageColor3 = Theme.SubText
+		paintOptions()
+	end)
+	self:_hover(row, head)
+	self:_register(s, row, s.Name .. " " .. table.concat(s.Options, " "))
+	maid:Give(head.Activated:Connect(function()
+		open = not open
+		layout(true)
+	end))
+	build()
+
+	function s:Set(options)
+		if type(options) ~= "table" then
+			options = { options }
+		end
+		if not s.MultipleOptions and #options > 1 then
+			options = { options[1] }
+		end
+		s.CurrentOption = options
+		paintOptions()
+		safeCall(s.Callback, s.CurrentOption)
+		s._changed:Fire(s.CurrentOption)
+		queueSave()
+	end
+	function s:Refresh(newOptions)
+		s.Options = newOptions or {}
+		local kept = {}
+		for _, o in ipairs(s.CurrentOption) do
+			if table.find(s.Options, o) then
+				table.insert(kept, o)
+			end
+		end
+		s.CurrentOption = kept
+		s._search = string.lower(s.Name .. " " .. table.concat(s.Options, " "))
+		build()
+		tab:_refresh()
+	end
+	return s
+end
+
+function Tab:CreateKeybind(s)
+	s = s or {}
+	s.Type = "Keybind"
+	s.CurrentKeybind = keyName(s.CurrentKeybind or "")
+	s._fired = Signal.new()
+	local row = self:_row(44, "Keybind")
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -130, 1, 0) })
+	local chip = create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(0, 30),
+		AutomaticSize = Enum.AutomaticSize.X, Text = "", FontFace = FONT_MONO_BOLD, TextSize = 12,
+		AutoButtonColor = false, BorderSizePixel = 0, Parent = row,
+	})
+	round(chip, UDim.new(0, 9))
+	padding(chip, 0, 12, 0, 12)
+	create("UISizeConstraint", { MinSize = Vector2.new(60, 30), Parent = chip })
+	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Parent = chip })
+	local blink
+
+	function s._paint()
+		local listening = Listening == s
+		name.TextColor3 = Theme.Text
+		chip.Text = listening and "PRESS..." or keyLabel(s.CurrentKeybind)
+		chip.TextColor3 = Theme.Text
+		chip.BackgroundColor3 = Theme.Field
+		chip.BackgroundTransparency = Theme.FieldTransparency
+		stroke.Color = listening and Theme.Accent or Theme.Stroke
+		stroke.Transparency = listening and 0 or Theme.StrokeTransparency
+		if blink then
+			blink:Cancel()
+			blink = nil
+			chip.TextTransparency = 0
+		end
+		if listening then
+			blink = Anim.loop(chip, { TextTransparency = 0.7 }, 0.4)
+		end
+	end
+	paint(s._paint)
+	self:_hover(row)
+	self:_register(s, row, s.Name)
+	addPin(s)
+	table.insert(Keybinds, s)
+
+	function s:_fire(down)
+		if s.HoldToInteract then
+			s._holding = down
+			safeCall(s.Callback, down)
+		elseif down then
+			safeCall(s.Callback)
+		end
+		if down then
+			s._fired:Fire()
+		end
+	end
+	function s:Set(key)
+		s.CurrentKeybind = keyName(key)
+		s._paint()
+		s._changed:Fire(s.CurrentKeybind)
+		queueSave()
+	end
+	self._window._maid:Give(chip.Activated:Connect(function()
+		local previous = Listening
+		if previous == s then
+			Listening = nil
+		else
+			Listening = s
+		end
+		if previous and previous ~= s then
+			previous._paint()
+		end
+		s._paint()
+	end))
+	return s
+end
+
+function Tab:CreateColorPicker(s)
+	s = s or {}
+	s.Type = "ColorPicker"
+	s.Color = s.Color or Color3.fromRGB(255, 255, 255)
+	local h, sat, val = s.Color:ToHSV()
+	local HEAD, BODY = 44, 136
+	local row = self:_row(HEAD, "ColorPicker")
+	row.ClipsDescendants = true
+	local head = create("TextButton", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -150, 1, 0) })
+	local hexText = label(head, "", 12, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -62, 0, 0), Size = UDim2.fromOffset(80, HEAD), TextXAlignment = Enum.TextXAlignment.Right })
+	local swatch = create("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(40, 24), BorderSizePixel = 0, Parent = head })
+	round(swatch, UDim.new(0, 8))
+
+	local svBox = create("Frame", { Position = UDim2.fromOffset(14, HEAD + 4), Size = UDim2.fromOffset(200, 116), BorderSizePixel = 0, Parent = row })
+	round(svBox, UDim.new(0, 10))
+	local white = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = svBox })
+	round(white, UDim.new(0, 10))
+	create("UIGradient", { Transparency = NumberSequence.new(0, 1), Parent = white })
+	local black = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, Parent = svBox })
+	round(black, UDim.new(0, 10))
+	create("UIGradient", { Transparency = NumberSequence.new(1, 0), Rotation = 90, Parent = black })
+	local svCursor = create("Frame", { Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, ZIndex = 3, Parent = svBox })
+	round(svCursor)
+	create("UIStroke", { Color = Color3.new(1, 1, 1), Thickness = 2, Parent = svCursor })
+
+	local hueBar = create("Frame", { Position = UDim2.fromOffset(226, HEAD + 4), Size = UDim2.fromOffset(14, 116), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Parent = row })
+	round(hueBar, UDim.new(0, 7))
+	local keys = {}
+	for i = 0, 6 do
+		table.insert(keys, ColorSequenceKeypoint.new(i / 6, Color3.fromHSV((i / 6) % 1, 1, 1)))
+	end
+	create("UIGradient", { Color = ColorSequence.new(keys), Rotation = 90, Parent = hueBar })
+	local hueCursor = create("Frame", { Size = UDim2.new(1, 6, 0, 4), AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 3, Parent = hueBar })
+	round(hueCursor)
+
+	local hexBox = create("TextBox", {
+		Position = UDim2.fromOffset(256, HEAD + 4), Size = UDim2.fromOffset(110, 32), Text = "", ClearTextOnFocus = false,
+		FontFace = FONT_MONO_BOLD, TextSize = 13, BorderSizePixel = 0, Parent = row,
+	})
+	round(hexBox, UDim.new(0, 10))
+	local rgbText = label(row, "", 12, FONT_MONO, { Position = UDim2.fromOffset(256, HEAD + 44), Size = UDim2.fromOffset(160, 18) })
+
+	local open = false
+	local function show()
+		svBox.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+		svCursor.Position = UDim2.fromScale(sat, 1 - val)
+		hueCursor.Position = UDim2.fromScale(0.5, h)
+		swatch.BackgroundColor3 = s.Color
+		local hex = "#" .. s.Color:ToHex():upper()
+		hexText.Text = hex
+		if not hexBox:IsFocused() then
+			hexBox.Text = hex
+		end
+		rgbText.Text = string.format("RGB %d, %d, %d", math.floor(s.Color.R * 255 + 0.5), math.floor(s.Color.G * 255 + 0.5), math.floor(s.Color.B * 255 + 0.5))
+	end
+	paint(function()
+		name.TextColor3 = Theme.Text
+		hexText.TextColor3 = Theme.SubText
+		rgbText.TextColor3 = Theme.SubText
+		hexBox.BackgroundColor3 = Theme.Field
+		hexBox.BackgroundTransparency = Theme.FieldTransparency
+		hexBox.TextColor3 = Theme.Text
+		show()
+	end)
+	self:_hover(row, head)
+	self:_register(s, row, s.Name)
+
+	local function commit()
+		s.Color = Color3.fromHSV(h, sat, val)
+		show()
+		safeCall(s.Callback, s.Color)
+		s._changed:Fire(s.Color)
+		queueSave()
+	end
+	function s:Set(color)
+		if typeof(color) ~= "Color3" then
+			return
+		end
+		s.Color = color
+		h, sat, val = color:ToHSV()
+		show()
+		safeCall(s.Callback, color)
+		s._changed:Fire(color)
+		queueSave()
+	end
+
+	local maid = self._window._maid
+	local function dragOn(area, onPos)
+		maid:Give(area.InputBegan:Connect(function(input)
+			if not isPress(input) then
+				return
+			end
+			onPos(input.Position)
+			local moveConn, endConn
+			moveConn = UserInputService.InputChanged:Connect(function(change)
+				if isMove(change) then
+					onPos(change.Position)
+				end
+			end)
+			endConn = UserInputService.InputEnded:Connect(function(ended)
+				if ended.UserInputType == input.UserInputType then
+					moveConn:Disconnect()
+					endConn:Disconnect()
+				end
+			end)
+		end))
+	end
+	dragOn(svBox, function(pos)
+		sat = math.clamp((pos.X - svBox.AbsolutePosition.X) / svBox.AbsoluteSize.X, 0, 1)
+		val = 1 - math.clamp((pos.Y - svBox.AbsolutePosition.Y) / svBox.AbsoluteSize.Y, 0, 1)
+		commit()
+	end)
+	dragOn(hueBar, function(pos)
+		h = math.clamp((pos.Y - hueBar.AbsolutePosition.Y) / hueBar.AbsoluteSize.Y, 0, 0.999)
+		commit()
+	end)
+	maid:Give(hexBox.FocusLost:Connect(function()
+		local hex = string.gsub(hexBox.Text, "[^%x]", "")
+		if #hex == 6 then
+			local ok, color = pcall(Color3.fromHex, hex)
+			if ok then
+				s:Set(color)
+				return
+			end
+		end
+		show()
+	end))
+	maid:Give(head.Activated:Connect(function()
+		open = not open
+		Anim.to(row, { Size = UDim2.new(1, 0, 0, open and (HEAD + BODY) or HEAD) }, 0.35)
+	end))
+	return s
+end
+
+--------------------------------------------------------------------------------
+-- Notifications: a Dynamic-Island pill that grows, holds, and shrinks away.
+--------------------------------------------------------------------------------
+
+local notifyCount = 0
+function Dotframe:Notify(s)
+	s = s or {}
+	local win = Window
+	if not win then
+		return
+	end
+	notifyCount = notifyCount + 1
+	local island = create("Frame", {
+		Name = "Notification", Size = UDim2.fromOffset(40, 40), BackgroundColor3 = Theme.Island,
+		BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true,
+		LayoutOrder = notifyCount, Parent = win._notifyHolder,
+	})
+	round(island)
+	local stroke = create("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 1, Thickness = 1, Parent = island })
+	local inner = create("Frame", { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 40), BackgroundTransparency = 1, Parent = island })
+	create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = inner })
+	padding(inner, 0, 18, 0, 12)
+	local iconHolder = create("Frame", { Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1, LayoutOrder = 1, Parent = inner })
+	if isAssetIcon(s.Image) then
+		create("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = assetUrl(s.Image), Parent = iconHolder })
+	else
+		local dot = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0, Parent = iconHolder })
+		round(dot)
+		local ring = create("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(1, 1), BackgroundColor3 = Theme.Accent, BackgroundTransparency = 0.4, BorderSizePixel = 0, Parent = iconHolder })
+		round(ring)
+		if not Anim.Reduce then
+			TweenService:Create(ring, tweenInfo(1.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, -1, false), { Size = UDim2.fromScale(2.2, 2.2), BackgroundTransparency = 1 }):Play()
+		end
+	end
+	local titleL = label(inner, string.upper(s.Title or "Notice"), 13, FONT_MONO_BOLD, {
+		Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X, TextColor3 = Color3.new(1, 1, 1),
+		TextTruncate = Enum.TextTruncate.None, LayoutOrder = 2, TextTransparency = 1,
+	})
+	local body = label(inner, s.Content or "", 13, FONT_UI, {
+		Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X, TextColor3 = Color3.fromRGB(199, 199, 204),
+		TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 3, TextTransparency = 1,
+	})
+	create("UISizeConstraint", { MaxSize = Vector2.new(300, 40), Parent = body })
+	local dismiss = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 5, Parent = island })
+
+	task.spawn(function()
+		RunService.Heartbeat:Wait()
+		local width = math.min(440, inner.AbsoluteSize.X)
+		Anim.to(island, { BackgroundTransparency = 0 }, 0.25)
+		Anim.to(stroke, { Transparency = 0.85 }, 0.25)
+		task.wait(Anim.Reduce and 0 or 0.2)
+		Anim.spring(island, { Size = UDim2.fromOffset(width, 40) }, 0.55)
+		Anim.to(titleL, { TextTransparency = 0 }, 0.3)
+		Anim.to(body, { TextTransparency = 0 }, 0.3)
+		local closed = false
+		local function close()
+			if closed then
+				return
+			end
+			closed = true
+			Anim.to(titleL, { TextTransparency = 1 }, 0.15)
+			Anim.to(body, { TextTransparency = 1 }, 0.15)
+			Anim.to(island, { Size = UDim2.fromOffset(40, 40) }, 0.35)
+			task.wait(Anim.Reduce and 0 or 0.35)
+			Anim.to(island, { BackgroundTransparency = 1 }, 0.2)
+			Anim.to(stroke, { Transparency = 1 }, 0.2)
+			task.wait(Anim.Reduce and 0 or 0.22)
+			island:Destroy()
+		end
+		dismiss.Activated:Connect(close)
+		task.wait(s.Duration or 6.5)
+		close()
+	end)
+end
+
+--------------------------------------------------------------------------------
+-- Floating widgets: their own ScreenGui, dragged independently of the window.
+--------------------------------------------------------------------------------
+
+local WidgetClass = {}
+WidgetClass.__index = WidgetClass
+
+local function grip(parent)
+	local g = create("Frame", { Size = UDim2.fromOffset(10, 14), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -4, 0.5, 0), BackgroundTransparency = 1, Parent = parent })
+	local dots = {}
+	for i = 0, 5 do
+		local d = create("Frame", { Size = UDim2.fromOffset(3, 3), Position = UDim2.fromOffset((i % 2) * 6, math.floor(i / 2) * 5 + 1), BorderSizePixel = 0, Parent = g })
+		round(d)
+		table.insert(dots, d)
+	end
+	paint(function()
+		for _, d in ipairs(dots) do
+			d.BackgroundColor3 = Theme.SubText
+		end
+	end)
+	return g
+end
+
+function Dotframe:CreateWidget(s)
+	assert(Window, "[Dotframe] Create a window before widgets.")
+	s = s or {}
+	local kind = s.Type or "Custom"
+	local w = setmetatable({ Type = kind, Settings = s, Locked = s.Draggable == false, Alive = true, Visible = true, _maid = Maid.new() }, WidgetClass)
+	table.insert(Widgets, w)
+
+	local width = s.Width or ((kind == "QuickToggles") and 0 or 240)
+	local defaultPos = UDim2.new(1, -(math.max(width, 120) + 20), 0, 80 + (#Widgets - 1) * 130)
+	local frame = create("Frame", {
+		Name = "Widget_" .. (s.Name or kind), Position = s.Position or defaultPos,
+		Size = UDim2.fromOffset(width, 0), AutomaticSize = (kind == "QuickToggles") and Enum.AutomaticSize.XY or Enum.AutomaticSize.Y,
+		BorderSizePixel = 0, Parent = Window._widgetGui,
+	})
+	round(frame, UDim.new(0, (kind == "Stats" or kind == "QuickToggles") and 32 or 20))
+	themed(frame, { BackgroundColor3 = "Background", BackgroundTransparency = "BackgroundTransparency" })
+	themed(create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = frame }), { Color = "Stroke", Transparency = "StrokeTransparency" })
+	local scale = create("UIScale", { Scale = Window.UserScale, Parent = frame })
+	table.insert(Window._scales, scale)
+	local lift = create("UIScale", { Parent = frame })
+	padding(frame, 6, 6, 6, 6)
+	w.Frame = frame
+	w._maid:Give(frame)
+
+	local handle = frame -- Stats: the whole pill is the handle
+	if kind == "Keybinds" or kind == "Custom" then
+		create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = frame })
+		local header = create("Frame", { Name = "Header", Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, LayoutOrder = 0, Parent = frame })
+		local hText = DotText.new(header, { Text = s.Name or kind, Dot = 2, Gap = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0) })
+		paint(function() hText:SetColor(Theme.Text) end)
+		grip(header)
+		handle = header
+	end
+
+	-- Dragging (with a small "lift"), snapping to edges and saving as Scale.
+	local posFlag
+	if s.Flag then
+		posFlag = { Type = "Widget", Flag = s.Flag, CurrentValue = nil }
+		function posFlag:Set(value)
+			if type(value) == "table" and value.X and value.Y then
+				posFlag.CurrentValue = { X = value.X, Y = value.Y }
+				frame.Position = UDim2.fromScale(value.X, value.Y)
+			end
+		end
+		Dotframe.Flags[s.Flag] = posFlag
+	end
+	if kind == "QuickToggles" then
+		create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder, Parent = frame })
+		handle = create("Frame", { Name = "Grip", Size = UDim2.fromOffset(18, 48), BackgroundTransparency = 1, LayoutOrder = 0, Parent = frame })
+		grip(handle)
+	end
+	attachDrag(handle, frame, {
+		Maid = w._maid,
+		Keep = 40,
+		CanStart = function()
+			return not w.Locked
+		end,
+		OnStart = function()
+			Anim.spring(lift, { Scale = 1.04 }, 0.3)
+		end,
+		OnEnd = function()
+			Anim.spring(lift, { Scale = 1 }, 0.35)
+			local view = Window._widgetGui.AbsoluteSize
+			local p, size = frame.AbsolutePosition, frame.AbsoluteSize
+			local x, y = p.X, p.Y
+			if x < 16 then x = 8 end
+			if y < 16 then y = 8 end
+			if view.X - (x + size.X) < 16 then x = view.X - size.X - 8 end
+			if view.Y - (y + size.Y) < 16 then y = view.Y - size.Y - 8 end
+			local target = UDim2.fromScale(x / view.X, y / view.Y)
+			Anim.to(frame, { Position = target }, 0.25)
+			if posFlag then
+				posFlag.CurrentValue = { X = x / view.X, Y = y / view.Y }
+				queueSave()
+			end
+		end,
+	})
+
+	if kind == "Keybinds" then
+		for i, el in ipairs(s.Elements or {}) do
+			local rowBtn = create("TextButton", { Size = UDim2.new(1, 0, 0, 34), Text = "", AutoButtonColor = false, BorderSizePixel = 0, BackgroundTransparency = 1, LayoutOrder = i, Parent = frame })
+			round(rowBtn, UDim.new(0, 12))
+			local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0), BorderSizePixel = 0, Parent = rowBtn })
+			round(dot)
+			local nameL = label(rowBtn, el.Name, 13, FONT_UI, { Position = UDim2.fromOffset(26, 0), Size = UDim2.new(1, -96, 1, 0) })
+			local keyL = label(rowBtn, "", 12, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 0), Size = UDim2.new(0, 70, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+			local function update()
+				nameL.TextColor3 = Theme.Text
+				keyL.TextColor3 = Theme.SubText
+				rowBtn.BackgroundColor3 = Theme.Accent
+				if el.Type == "Toggle" then
+					keyL.Text = el.CurrentValue and "ON" or "OFF"
+					dot.BackgroundColor3 = el.CurrentValue and Theme.Accent or Theme.Track
+					dot.BackgroundTransparency = el.CurrentValue and 0 or Theme.TrackTransparency
+				else
+					keyL.Text = keyLabel(el.CurrentKeybind)
+					dot.BackgroundColor3 = el._holding and Theme.Accent or Theme.Track
+					dot.BackgroundTransparency = el._holding and 0 or Theme.TrackTransparency
+				end
+			end
+			paint(update)
+			if el._changed then
+				w._maid:Give(el._changed:Connect(update))
+			end
+			if el._fired then
+				w._maid:Give(el._fired:Connect(function()
+					rowBtn.BackgroundTransparency = 0.5
+					Anim.to(rowBtn, { BackgroundTransparency = 1 }, 0.6)
+					update()
+				end))
+			end
+			w._maid:Give(rowBtn.Activated:Connect(function()
+				if el.Type == "Toggle" then
+					el:Set(not el.CurrentValue)
+				elseif el._fire and not el.HoldToInteract then
+					el:_fire(true)
+				end
+			end))
+		end
+	elseif kind == "Stats" then
+		frame.Size = UDim2.fromOffset(s.Width or 230, 60)
+		frame.AutomaticSize = Enum.AutomaticSize.None
+		local fps = DotText.new(frame, { Text = "60", Dot = 3, Gap = 1, Position = UDim2.fromOffset(16, 6) })
+		local fpsL = label(frame, "FPS", 10, FONT_MONO_BOLD, { Position = UDim2.fromOffset(16, 36), Size = UDim2.fromOffset(60, 12) })
+		local sep = create("Frame", { Position = UDim2.fromOffset(92, 10), Size = UDim2.fromOffset(1, 28), BorderSizePixel = 0, Parent = frame })
+		local ping = DotText.new(frame, { Text = "0", Dot = 3, Gap = 1, Position = UDim2.fromOffset(108, 6) })
+		local pingL = label(frame, "MS", 10, FONT_MONO_BOLD, { Position = UDim2.fromOffset(108, 36), Size = UDim2.fromOffset(60, 12) })
+		grip(frame)
+		paint(function()
+			fps:SetColor(Theme.Text)
+			ping:SetColor(Theme.Text)
+			fpsL.TextColor3 = Theme.SubText
+			pingL.TextColor3 = Theme.SubText
+			sep.BackgroundColor3 = Theme.Stroke
+			sep.BackgroundTransparency = Theme.StrokeTransparency
+		end)
+		-- Counts frames cheaply and updates the text twice a second.
+		local frames = 0
+		w._maid:Give(RunService.Heartbeat:Connect(function()
+			frames = frames + 1
+		end))
+		task.spawn(function()
+			while w.Alive do
+				frames = 0
+				task.wait(0.5)
+				if not w.Alive then
+					break
+				end
+				if w.Visible then
+					fps:SetText(tostring(frames * 2))
+					local okPing, value = pcall(function()
+						return LocalPlayer:GetNetworkPing()
+					end)
+					ping:SetText(okPing and tostring(math.floor(value * 1000 + 0.5)) or "--")
+				end
+			end
+		end)
+	elseif kind == "QuickToggles" then
+		for i, el in ipairs(s.Elements or {}) do
+			local b = create("TextButton", { Size = UDim2.fromOffset(48, 48), Text = "", AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = i, Parent = frame })
+			round(b)
+			local initials = string.upper(string.sub(el.Name or "?", 1, 2))
+			local d = DotText.new(b, { Text = initials, Dot = 2, Gap = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
+			local function update()
+				local on = el.CurrentValue
+				Anim.to(b, { BackgroundColor3 = on and Theme.Active or Theme.Field, BackgroundTransparency = on and 0 or Theme.FieldTransparency }, 0.25)
+				d:SetColor(on and Theme.OnActive or Theme.Text)
+			end
+			paint(update)
+			if el._changed then
+				w._maid:Give(el._changed:Connect(update))
+			end
+			w._maid:Give(b.Activated:Connect(function()
+				local ps = b:FindFirstChild("PressScale") or create("UIScale", { Name = "PressScale", Parent = b })
+				ps.Scale = 0.88
+				Anim.spring(ps, { Scale = 1 }, 0.4)
+				el:Set(not el.CurrentValue)
+			end))
+		end
+	else
+		w.Container = create("Frame", { Name = "Container", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1, Parent = frame })
+	end
+
+	-- Pop in
+	lift.Scale = 0.85
+	Anim.spring(lift, { Scale = 1 }, 0.5)
+	if Window._widgetsHidden then
+		w:SetVisible(false)
+	end
+	return w
+end
+
+function WidgetClass:SetVisible(visible)
+	self.Visible = visible and true or false
+	self.Frame.Visible = self.Visible
+end
+
+function WidgetClass:Lock(locked)
+	self.Locked = locked ~= false
+end
+
+function WidgetClass:Destroy()
+	self.Alive = false
+	self._maid:Clean()
+	for i, w in ipairs(Widgets) do
+		if w == self then
+			table.remove(Widgets, i)
+			break
+		end
+	end
+end
+
+function Dotframe:SetWidgetsVisible(visible)
+	if Window then
+		Window._widgetsHidden = not visible
+	end
+	for _, w in ipairs(Widgets) do
+		w:SetVisible(visible)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Built-in tabs: Configs and Appearance (made from the public elements)
+--------------------------------------------------------------------------------
+
+function WindowClass:CreateConfigTab(name, icon)
+	local tab = self:CreateTab(name or "Configs", icon)
+	local hasFS = Dotframe:HasFileSystem()
+
+	tab:CreateSection("Status")
+	local status = tab:CreateParagraph({ Title = "Config files", Content = "" })
+	local function refreshStatus()
+		if not hasFS then
+			status:Set({ Title = "File functions unavailable", Content = "writefile / readfile were not found. Pass your own with Dotframe:SetFileAdapter({ write, read, isfile, isfolder, makefolder, listfiles, delfile })." })
+			return
+		end
+		local auto = Dotframe:GetAutoload()
+		status:Set({
+			Title = "Saving to " .. Config.Folder,
+			Content = (Config.Enabled and ("Auto-save on · " .. Config.FileName .. ConfigExtension) or "Auto-save off")
+				.. "\nAutoload: " .. (auto or "none"),
+		})
+	end
+	refreshStatus()
+
+	tab:CreateSection("Profiles")
+	local nameInput = tab:CreateInput({ Name = "Config name", PlaceholderText = "e.g. Max FPS", RemoveTextAfterFocusLost = false })
+	local list = tab:CreateDropdown({ Name = "Saved configs", Options = Dotframe:ListProfiles(), CurrentOption = {}, MultipleOptions = false })
+	local function selected()
+		return list.CurrentOption[1]
+	end
+	local function refreshList()
+		list:Refresh(Dotframe:ListProfiles())
+		refreshStatus()
+	end
+
+	tab:CreateButton({ Name = "Save as new / overwrite", Callback = function()
+		local n = cleanName(nameInput.CurrentValue)
+		if n == "" then
+			n = selected() or ""
+		end
+		if n == "" then
+			Dotframe:Notify({ Title = "Name needed", Content = "Type a config name first", Duration = 3 })
+			return
+		end
+		if Dotframe:SaveProfile(n) then
+			refreshList()
+			list:Set({ n })
+			Dotframe:Notify({ Title = "Saved", Content = n, Duration = 3 })
+		else
+			Dotframe:Notify({ Title = "Save failed", Content = "Check file functions", Duration = 4 })
+		end
+	end })
+	tab:CreateButton({ Name = "Load selected", Callback = function()
+		local n = selected()
+		if n and Dotframe:LoadProfile(n) then
+			Dotframe:Notify({ Title = "Loaded", Content = n, Duration = 3 })
+		else
+			Dotframe:Notify({ Title = "Nothing loaded", Content = "Pick a saved config", Duration = 3 })
+		end
+	end })
+	tab:CreateButton({ Name = "Delete selected", Callback = function()
+		local n = selected()
+		if n and Dotframe:DeleteProfile(n) then
+			refreshList()
+			Dotframe:Notify({ Title = "Deleted", Content = n, Duration = 3 })
+		end
+	end })
+	tab:CreateButton({ Name = "Refresh list", Callback = refreshList })
+
+	tab:CreateSection("Autoload")
+	tab:CreateButton({ Name = "Autoload selected on join", Callback = function()
+		local n = selected()
+		if n and Dotframe:SetAutoload(n) then
+			refreshStatus()
+			Dotframe:Notify({ Title = "Autoload set", Content = n, Duration = 3 })
+		end
+	end })
+	tab:CreateButton({ Name = "Clear autoload", Callback = function()
+		Dotframe:SetAutoload(nil)
+		refreshStatus()
+		Dotframe:Notify({ Title = "Autoload cleared", Content = "Main config loads instead", Duration = 3 })
+	end })
+	return tab
+end
+
+function WindowClass:CreateAppearanceTab(name, icon)
+	local tab = self:CreateTab(name or "Appearance", icon)
+	local themeNames = { "Glass", "Dark", "Light", "Mono" }
+
+	tab:CreateSection("Theme")
+	tab:CreateDropdown({ Name = "Theme", Options = themeNames, CurrentOption = { "Glass" }, MultipleOptions = false, Flag = "Dotframe_Theme", Callback = function(opts)
+		if opts[1] then
+			WindowClass.ModifyTheme(opts[1])
+		end
+	end })
+	tab:CreateColorPicker({ Name = "Accent colour", Color = Theme.Accent, Flag = "Dotframe_Accent", Callback = function(color)
+		self:SetAccent(color)
+	end })
+	tab:CreateSlider({ Name = "Window transparency", Range = { 0, 90 }, Increment = 5, Suffix = "%", CurrentValue = math.floor(Theme.BackgroundTransparency * 100 + 0.5), Flag = "Dotframe_Transparency", Callback = function(v)
+		self:SetTransparency(v / 100)
+	end })
+
+	tab:CreateSection("Layout")
+	tab:CreateSlider({ Name = "UI scale", Range = { 70, 130 }, Increment = 5, Suffix = "%", CurrentValue = 100, Flag = "Dotframe_Scale", Callback = function(v)
+		self:SetScale(v / 100)
+	end })
+	tab:CreateToggle({ Name = "Show widgets", CurrentValue = true, Flag = "Dotframe_Widgets", Callback = function(on)
+		Dotframe:SetWidgetsVisible(on)
+	end })
+
+	tab:CreateSection("Behaviour")
+	local toggleKey = tab:CreateKeybind({ Name = "Toggle menu key", CurrentKeybind = self.ToggleKey, HoldToInteract = false, Flag = "Dotframe_ToggleKey" })
+	toggleKey._changed:Connect(function(key)
+		self.ToggleKey = key
+	end)
+	tab:CreateToggle({ Name = "Reduce motion", CurrentValue = false, Flag = "Dotframe_ReduceMotion", Callback = function(on)
+		self:SetReduceMotion(on)
+	end })
+	return tab
+end
+
+--------------------------------------------------------------------------------
+-- Teardown
+--------------------------------------------------------------------------------
+
+function Dotframe:Destroy()
+	for i = #Widgets, 1, -1 do
+		Widgets[i]:Destroy()
+	end
+	if Window then
+		Window._maid:Clean()
+	end
+	Window = nil
+	Dotframe._window = nil
+	Listening = nil
+	table.clear(Keybinds)
+	table.clear(Painters)
+	table.clear(Dotframe.Flags)
+	Config.Enabled = false
+end
+
+return Dotframe
