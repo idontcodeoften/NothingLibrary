@@ -200,7 +200,7 @@ end
 -- per (time, style); a new tween on the same property replaces the old one.
 --------------------------------------------------------------------------------
 
-local Anim = { Reduce = false }
+local Anim = { Reduce = false, Bouncy = false }
 local infoCache = {}
 
 local function tweenInfo(t, style, direction, repeatCount, reverses)
@@ -228,8 +228,12 @@ function Anim.to(inst, props, t, style, direction)
 	return tween
 end
 
+-- "Spring" motion. Smooth by default; Bouncy turns the overshoot back on.
 function Anim.spring(inst, props, t)
-	return Anim.to(inst, props, t or 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	if Anim.Bouncy then
+		return Anim.to(inst, props, t or 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	end
+	return Anim.to(inst, props, (t or 0.45) * 0.9, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 end
 
 function Anim.loop(inst, props, t)
@@ -975,13 +979,341 @@ local function attachDrag(handle, target, opts)
 	return conn
 end
 
+--------------------------------------------------------------------------------
+-- Key system. Same settings as Rayfield's KeySystem / KeySettings:
+--   KeySystem = true,
+--   KeySettings = { Title, Subtitle, Note, FileName, SaveKey, GrabKeyFromSite, Key = {...} }
+-- Extras: Link (shown as "Get key", copied with setclipboard),
+--         Validate = function(key) return true/false end, MaxAttempts.
+--------------------------------------------------------------------------------
+
+local KEY_FOLDER = "Dotframe/Key System"
+
+local function trim(text)
+	return (string.gsub(tostring(text or ""), "^%s*(.-)%s*$", "%1"))
+end
+
+local function keyList(ks)
+	local keys = ks.Key
+	if type(keys) ~= "table" then
+		keys = keys and { keys } or {}
+	end
+	if ks.GrabKeyFromSite then
+		local fetched = {}
+		for _, url in ipairs(keys) do
+			local ok, body = pcall(function()
+				return game:HttpGet(url)
+			end)
+			if ok and body then
+				table.insert(fetched, (string.gsub(body, "[\r\n]", "")))
+			else
+				warn("[Dotframe] Could not fetch key from " .. tostring(url))
+			end
+		end
+		keys = fetched
+	end
+	local out = {}
+	for _, k in ipairs(keys) do
+		out[trim(k)] = true
+	end
+	return out
+end
+
+local function checkKey(ks, key, cache)
+	key = trim(key)
+	if key == "" then
+		return false
+	end
+	if type(ks.Validate) == "function" then
+		local ok, result = pcall(ks.Validate, key)
+		if ok and result then
+			return true
+		end
+	end
+	if ks.Key ~= nil then
+		cache.list = cache.list or keyList(ks)
+		return cache.list[key] == true
+	end
+	return false
+end
+
+local function keyPath(ks)
+	return KEY_FOLDER .. "/" .. cleanName(ks.FileName or "Key") .. ConfigExtension
+end
+
+-- Shows the key screen and waits. Returns true once a good key is entered,
+-- false if the player closes it.
+local function runKeySystem(ks, parent, windowName, logoSource)
+	local cache = {}
+	-- A saved key that still works skips the screen.
+	if ks.SaveKey and Dotframe:HasFileSystem() then
+		local ok, saved = pcall(function()
+			return FS.isfile(keyPath(ks)) and FS.read(keyPath(ks))
+		end)
+		if ok and type(saved) == "string" and checkKey(ks, saved, cache) then
+			return true
+		end
+	end
+
+	local gui = create("ScreenGui", {
+		Name = "DotframeKey", ResetOnSpawn = false, DisplayOrder = 80, IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = parent,
+	})
+	local blur = create("BlurEffect", { Name = "DotframeKeyBlur", Size = 0, Parent = workspace.CurrentCamera })
+	local backdrop = create("Frame", {
+		Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1,
+		BorderSizePixel = 0, Parent = gui,
+	})
+	local card = create("CanvasGroup", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(380, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Theme.Background,
+		BackgroundTransparency = math.min(Theme.BackgroundTransparency, 0.1), GroupTransparency = 1,
+		BorderSizePixel = 0, Parent = gui,
+	})
+	round(card, UDim.new(0, 24))
+	create("UIStroke", { Color = Theme.Stroke, Transparency = Theme.StrokeTransparency, Thickness = 1, Parent = card })
+	local cardScale = create("UIScale", { Scale = 0.96, Parent = card })
+	create("UISizeConstraint", { MaxSize = Vector2.new(380, math.huge), Parent = card })
+	padding(card, 22, 22, 22, 22)
+	create("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = card })
+
+	-- Nothing-style dot field in the top-right corner (a zero-height row, so
+	-- the list layout ignores it).
+	local deco = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, LayoutOrder = 0, Parent = card,
+	})
+	local fieldDots = {}
+	for row = 0, 3 do
+		for col = 0, 9 do
+			local d = create("Frame", {
+				Size = UDim2.fromOffset(4, 4), AnchorPoint = Vector2.new(1, 0),
+				Position = UDim2.new(1, -col * 10 + 6, 0, row * 10 - 8),
+				BackgroundColor3 = Theme.SubText, BackgroundTransparency = 0.55 + col * 0.045 + row * 0.05,
+				BorderSizePixel = 0, ZIndex = 0, Parent = deco,
+			})
+			round(d)
+			table.insert(fieldDots, d)
+		end
+	end
+
+	-- Header: lock square, close button.
+	local header = create("Frame", { Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, LayoutOrder = 1, Parent = card })
+	local badge = create("Frame", { Size = UDim2.fromOffset(40, 40), BackgroundColor3 = Theme.Active, BorderSizePixel = 0, Parent = header })
+	round(badge, UDim.new(0, 12))
+	local lock = create("ImageLabel", {
+		Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		BackgroundTransparency = 1, Image = Icons["lock"] or "", ImageColor3 = Theme.OnActive, Parent = badge,
+	})
+	local close = create("TextButton", {
+		Size = UDim2.fromOffset(32, 32), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+		BackgroundColor3 = Theme.Field, BackgroundTransparency = Theme.FieldTransparency, Text = "",
+		AutoButtonColor = false, BorderSizePixel = 0, Parent = header,
+	})
+	round(close)
+	for _, rot in ipairs({ 45, -45 }) do
+		create("Frame", {
+			Size = UDim2.fromOffset(12, 2), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Rotation = rot, BackgroundColor3 = Theme.Text, BorderSizePixel = 0, Parent = close,
+		})
+	end
+
+	-- Title in dot-matrix, with a blinking caret.
+	local titleText = string.upper(ks.Title or windowName or "Key")
+	local titleHolder = create("Frame", { Size = UDim2.new(1, 0, 0, 27), BackgroundTransparency = 1, LayoutOrder = 2, Parent = card })
+	local small = #titleText > 13
+	local title = DotText.new(titleHolder, { Text = titleText, Dot = small and 2 or 3, Gap = 1, Color = Theme.Text })
+	local caret = create("Frame", {
+		Size = UDim2.fromOffset(small and 7 or 9, small and 20 or 27), Position = UDim2.fromOffset(title.Width + 6, 0),
+		BackgroundColor3 = Theme.Accent, BorderSizePixel = 0, Parent = titleHolder,
+	})
+	Anim.loop(caret, { BackgroundTransparency = 1 }, 0.55)
+	label(card, string.upper(ks.Subtitle or "Key system"), 11, FONT_MONO_BOLD, {
+		Size = UDim2.new(1, 0, 0, 14), TextColor3 = Theme.SubText, LayoutOrder = 3,
+	})
+	if ks.Note and ks.Note ~= "" then
+		label(card, ks.Note, 13, FONT_UI, {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+			TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top,
+			TextColor3 = Theme.SubText, LayoutOrder = 4,
+		})
+	end
+
+	-- Key field.
+	local box = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = Theme.Field, BackgroundTransparency = Theme.FieldTransparency,
+		BorderSizePixel = 0, LayoutOrder = 5, Parent = card,
+	})
+	round(box, UDim.new(0, 14))
+	local boxStroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1.5, Color = Theme.Accent, Transparency = 1, Parent = box })
+	create("ImageLabel", {
+		Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.5, 0),
+		BackgroundTransparency = 1, Image = Icons["lock"] or "", ImageColor3 = Theme.SubText, Parent = box,
+	})
+	local input = create("TextBox", {
+		Position = UDim2.fromOffset(40, 0), Size = UDim2.new(1, -52, 1, 0), BackgroundTransparency = 1,
+		Text = "", PlaceholderText = "Paste your key", ClearTextOnFocus = false, FontFace = FONT_MONO,
+		TextSize = 14, TextColor3 = Theme.Text, PlaceholderColor3 = Theme.SubText,
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = box,
+	})
+	local status = label(card, "ENTER YOUR KEY", 11, FONT_MONO_BOLD, {
+		Size = UDim2.new(1, 0, 0, 14), TextColor3 = Theme.SubText, LayoutOrder = 6,
+	})
+
+	-- Buttons.
+	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, LayoutOrder = 7, Parent = card })
+	local hasLink = type(ks.Link) == "string" and ks.Link ~= ""
+	local function makeButton(text, primary, x, w)
+		local b = create("TextButton", {
+			Position = UDim2.new(x, x > 0 and 5 or 0, 0, 0), Size = UDim2.new(w, w < 1 and -5 or 0, 1, 0),
+			BackgroundColor3 = primary and Theme.Active or Theme.Field,
+			BackgroundTransparency = primary and 0 or Theme.FieldTransparency,
+			Text = text, FontFace = FONT_BOLD, TextSize = 14, TextColor3 = primary and Theme.OnActive or Theme.Text,
+			AutoButtonColor = false, BorderSizePixel = 0, Parent = row,
+		})
+		round(b, UDim.new(0, 14))
+		local sc = create("UIScale", { Parent = b })
+		b.MouseEnter:Connect(function()
+			Anim.to(sc, { Scale = 1.02 }, 0.15)
+		end)
+		b.MouseLeave:Connect(function()
+			Anim.to(sc, { Scale = 1 }, 0.2)
+		end)
+		return b
+	end
+	local getKey = hasLink and makeButton("Get key", false, 0, 0.5) or nil
+	local unlock = makeButton("Unlock", true, hasLink and 0.5 or 0, hasLink and 0.5 or 1)
+
+	-- In.
+	local result
+	Anim.to(backdrop, { BackgroundTransparency = 0.45 }, 0.35)
+	Anim.to(blur, { Size = 18 }, 0.35)
+	Anim.to(card, { GroupTransparency = 0 }, 0.35)
+	Anim.to(cardScale, { Scale = 1 }, 0.4)
+	for i, d in ipairs(fieldDots) do
+		local target = d.BackgroundTransparency
+		d.BackgroundTransparency = 1
+		task.delay(0.15 + (i % 10) * 0.025, function()
+			Anim.to(d, { BackgroundTransparency = target }, 0.3)
+		end)
+	end
+
+	local function setStatus(text, color)
+		status.Text = text
+		status.TextColor3 = color or Theme.SubText
+	end
+	local function shake()
+		local x = 0.5
+		task.spawn(function()
+			for _, dx in ipairs({ -10, 8, -6, 4, -2, 0 }) do
+				Anim.to(card, { Position = UDim2.new(x, dx, 0.5, 0) }, 0.05, Enum.EasingStyle.Sine)
+				task.wait(0.05)
+			end
+		end)
+	end
+	local function finish(ok)
+		if result ~= nil then
+			return
+		end
+		result = ok
+	end
+
+	local attempts, busy = 0, false
+	local function submit()
+		if busy or result ~= nil then
+			return
+		end
+		local key = trim(input.Text)
+		if key == "" then
+			setStatus("ENTER YOUR KEY", Theme.Accent)
+			shake()
+			return
+		end
+		busy = true
+		unlock.Text = "Checking..."
+		setStatus("CHECKING KEY")
+		local good = checkKey(ks, key, cache)
+		busy = false
+		if good then
+			lock.Image = Icons["lock-open"] or lock.Image
+			unlock.Text = "Unlocked"
+			setStatus("ACCESS GRANTED", Theme.Text)
+			Anim.to(boxStroke, { Color = Theme.Text, Transparency = 0.2 }, 0.2)
+			if ks.SaveKey and Dotframe:HasFileSystem() then
+				pcall(function()
+					ensureFolder(KEY_FOLDER)
+					FS.write(keyPath(ks), key)
+				end)
+			end
+			task.wait(0.45)
+			finish(true)
+			return
+		end
+		attempts = attempts + 1
+		unlock.Text = "Unlock"
+		local max = tonumber(ks.MaxAttempts)
+		if max and attempts >= max then
+			setStatus("NO ATTEMPTS LEFT", Theme.Accent)
+			shake()
+			task.wait(1.2)
+			finish(false)
+			return
+		end
+		setStatus(max and ("WRONG KEY · " .. (max - attempts) .. " LEFT") or "WRONG KEY", Theme.Accent)
+		boxStroke.Color = Theme.Accent
+		boxStroke.Transparency = 0
+		Anim.to(boxStroke, { Transparency = 0.6 }, 0.8)
+		shake()
+	end
+
+	input.Focused:Connect(function()
+		Anim.to(boxStroke, { Color = Theme.Accent, Transparency = 0.3 }, 0.2)
+	end)
+	input.FocusLost:Connect(function(enter)
+		Anim.to(boxStroke, { Transparency = 1 }, 0.3)
+		if enter then
+			task.spawn(submit)
+		end
+	end)
+	unlock.Activated:Connect(function()
+		task.spawn(submit)
+	end)
+	if getKey then
+		getKey.Activated:Connect(function()
+			local copy = fn(setclipboard) or fn(toclipboard)
+			if copy and pcall(copy, ks.Link) then
+				setStatus("LINK COPIED · PASTE IT IN YOUR BROWSER", Theme.Text)
+			else
+				setStatus(string.upper(ks.Link), Theme.Text)
+			end
+		end)
+	end
+	close.Activated:Connect(function()
+		finish(false)
+	end)
+
+	Dotframe._keyUI = { Gui = gui, Input = input, Unlock = unlock, GetKey = getKey, Close = close, Status = status }
+	while result == nil do
+		task.wait(0.05)
+	end
+	Dotframe._keyUI = nil
+
+	-- Out.
+	Anim.to(card, { GroupTransparency = 1 }, 0.3)
+	Anim.to(cardScale, { Scale = result and 1.03 or 0.96 }, 0.3)
+	Anim.to(backdrop, { BackgroundTransparency = 1 }, 0.3)
+	Anim.to(blur, { Size = 0 }, 0.3)
+	task.wait(Anim.Reduce and 0 or 0.32)
+	gui:Destroy()
+	blur:Destroy()
+	return result
+end
+
 function Dotframe:CreateWindow(settings)
 	assert(Window == nil, "[Dotframe] Only one window is supported. Call Dotframe:Destroy() first.")
 	settings = settings or {}
 
 	local self = setmetatable({}, WindowClass)
 	Window = self
-	Dotframe._window = self
 	self.Settings = settings
 	self.Name = settings.Name or "Dotframe"
 	self.ToggleKey = keyName(settings.ToggleUIKeybind or "K")
@@ -1022,6 +1354,25 @@ function Dotframe:CreateWindow(settings)
 	end
 
 	local parent = settings.Parent or LocalPlayer:WaitForChild("PlayerGui")
+	Anim.Bouncy = settings.Bouncy == true
+
+	-- Key system first: nothing else is built until a good key is entered.
+	-- If the player closes it, the calling script stops here (like Rayfield).
+	if settings.KeySystem then
+		self._keyLocked = true
+		local passed = runKeySystem(type(settings.KeySettings) == "table" and settings.KeySettings or {}, parent, self.Name, settings.Logo)
+		if not passed then
+			self._maid:Clean()
+			Window = nil
+			Dotframe._window = nil
+			Dotframe.KeyRejected = true
+			while true do
+				task.wait(3600)
+			end
+		end
+	end
+	self._keyLocked = nil
+	Dotframe._window = self
 
 	-- Three layers: window, widgets, notifications.
 	local gui = self._maid:Give(create("ScreenGui", {
@@ -1586,6 +1937,7 @@ function WindowClass:SetBlur(on, strength)
 	end
 	glass.Active = active
 	glass.Dof.NearIntensity = self._blurStrength or 1
+	glass.Dof.Enabled = true
 	glass.Dof.Parent = active and game:GetService("Lighting") or nil
 	glass.Part.Transparency = active and 0.98 or 1
 	-- Other depth-of-field effects would fight ours: pause them meanwhile.
@@ -1609,11 +1961,12 @@ function WindowClass:_checkQuality()
 	pcall(function()
 		local level = UserSettings():GetService("UserGameSettings").SavedQualityLevel
 		local n = tonumber(string.match(level.Name, "%d+"))
-		if n and n < 8 then
+		if n == nil or n < 8 then
 			Dotframe:Notify({
 				Title = "Blur",
-				Content = "Background blur shows at graphics quality 8 or higher. Yours is " .. n .. ".",
-				Duration = 6,
+				Content = (n and ("Your graphics quality is " .. n .. ". ") or "Graphics quality is on Automatic. ")
+					.. "Roblox only draws background blur at 8 or higher: Settings > Graphics Mode: Manual, then 8+.",
+				Duration = 8,
 			})
 		end
 	end)
@@ -1645,6 +1998,18 @@ function WindowClass:_buildGlass()
 		CastShadow = false, Locked = true, Parent = workspace,
 	}))
 	glass.Mesh = create("SpecialMesh", { MeshType = Enum.MeshType.Brick, Offset = Vector3.new(0, 0, -0.000001), Parent = glass.Part })
+	-- FPS boosters often turn every part to plastic and every depth of field
+	-- off; either kills the blur, so put them back.
+	self._maid:Give(glass.Part:GetPropertyChangedSignal("Material"):Connect(function()
+		if glass.Part.Material ~= Enum.Material.Glass then
+			glass.Part.Material = Enum.Material.Glass
+		end
+	end))
+	self._maid:Give(glass.Dof:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if glass.Active and not glass.Dof.Enabled then
+			glass.Dof.Enabled = true
+		end
+	end))
 	self._maid:Give(function()
 		for effect, enabled in pairs(glass.Others) do
 			if effect.Parent then
@@ -1928,6 +2293,10 @@ end
 function WindowClass:SetScale(value)
 	self.UserScale = math.clamp(value, 0.6, 1.5)
 	self._fit()
+end
+
+function WindowClass:SetBouncy(on)
+	Anim.Bouncy = on and true or false
 end
 
 function WindowClass:SetReduceMotion(on)
@@ -3685,7 +4054,7 @@ local NOTIFY_PILL_MAX, NOTIFY_CARD_W = 440, 380
 function Dotframe:Notify(s)
 	s = s or {}
 	local win = Window
-	if not win then
+	if not win or win._keyLocked then
 		return
 	end
 	notifyCount = notifyCount + 1
@@ -4611,6 +4980,9 @@ function WindowClass:CreateAppearanceTab(name, icon)
 	toggleKey._changed:Connect(function(key)
 		self.ToggleKey = key
 	end)
+	tab:CreateToggle({ Name = "Bouncy animations", CurrentValue = Anim.Bouncy, Flag = "Dotframe_Bouncy", Callback = function(on)
+		Anim.Bouncy = on
+	end })
 	tab:CreateToggle({ Name = "Reduce motion", CurrentValue = false, Flag = "Dotframe_ReduceMotion", Callback = function(on)
 		self:SetReduceMotion(on)
 	end })
