@@ -393,6 +393,89 @@ local FONT_BOLD = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.Font
 local FONT_MONO = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Medium)
 local FONT_MONO_BOLD = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Bold)
 
+-- Fonts you can pick for the UI, the small labels and the lyrics. All are
+-- built into Roblox, so nothing needs to load.
+local FONT_LIST = {
+	{ "Gotham", "GothamSSm" }, { "Builder Sans", "BuilderSans" }, { "Montserrat", "Montserrat" },
+	{ "Roboto", "Roboto" }, { "Ubuntu", "Ubuntu" }, { "Nunito", "Nunito" }, { "Source Sans", "SourceSansPro" },
+	{ "Titillium", "TitilliumWeb" }, { "Michroma", "Michroma" }, { "Oswald", "Oswald" }, { "Jura", "Jura" },
+	{ "Sarpanch", "Sarpanch" }, { "Fredoka", "FredokaOne" }, { "Bangers", "Bangers" }, { "Permanent Marker", "PermanentMarker" },
+	{ "Special Elite", "SpecialElite" }, { "Press Start", "PressStart2P" }, { "Arcade", "Arcade" },
+	{ "Highway Gothic", "HighwayGothic" }, { "Roboto Mono", "RobotoMono" }, { "Inconsolata", "Inconsolata" },
+}
+local FONT_NAMES = {}
+for _, f in ipairs(FONT_LIST) do
+	table.insert(FONT_NAMES, f[1])
+end
+-- A font name from the list, a family name ("Montserrat") or a full
+-- "rbxasset://fonts/families/....json" / "rbxassetid://..." path.
+local function fontFamily(name)
+	if type(name) ~= "string" or name == "" then
+		return nil
+	end
+	if string.find(name, "^rbxasset") then
+		return name
+	end
+	local low = string.lower(name)
+	for _, f in ipairs(FONT_LIST) do
+		if string.lower(f[1]) == low or string.lower(f[2]) == low then
+			return "rbxasset://fonts/families/" .. f[2] .. ".json"
+		end
+	end
+	return "rbxasset://fonts/families/" .. string.gsub(name, "%s", "") .. ".json"
+end
+
+-- Swaps a font family on every text object under the given roots, keeping
+-- each one's weight and style.
+local function swapFontFamily(roots, from, to)
+	if not from or not to or from == to then
+		return
+	end
+	for _, root in ipairs(roots) do
+		if root then
+			local list = root:GetDescendants()
+			for _, obj in ipairs(list) do
+				if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+					local f = obj.FontFace
+					if f and f.Family == from then
+						obj.FontFace = Font.new(to, f.Weight, f.Style)
+					end
+				end
+			end
+		end
+	end
+end
+
+local function setUiFonts(ui, mono)
+	local roots = {}
+	local win = Dotframe._window
+	if win then
+		roots = { win._gui, win._widgetGui, win._notifyGui }
+	end
+	if Dotframe._keyUI then
+		table.insert(roots, Dotframe._keyUI.Gui)
+	end
+	ui, mono = fontFamily(ui), fontFamily(mono)
+	if ui then
+		local old = FONT_UI.Family
+		FONT_UI = Font.new(ui, Enum.FontWeight.Medium)
+		FONT_BOLD = Font.new(ui, Enum.FontWeight.Bold)
+		swapFontFamily(roots, old, ui)
+	end
+	if mono then
+		local old = FONT_MONO.Family
+		FONT_MONO = Font.new(mono, Enum.FontWeight.Medium)
+		FONT_MONO_BOLD = Font.new(mono, Enum.FontWeight.Bold)
+		swapFontFamily(roots, old, mono)
+	end
+end
+Dotframe.Fonts = FONT_NAMES
+-- Dotframe:SetFont("Montserrat") changes the UI font; the second font is for
+-- the small all-caps labels (default Roboto Mono). Either can be nil.
+function Dotframe:SetFont(ui, mono)
+	setUiFonts(ui, mono)
+end
+
 local function label(parent, text, size, font, props)
 	local l = create("TextLabel", {
 		BackgroundTransparency = 1,
@@ -1323,6 +1406,9 @@ function Dotframe:CreateWindow(settings)
 	self._maid = Maid.new()
 	self._scales = {}
 
+	if settings.Font or settings.MonoFont then
+		setUiFonts(settings.Font, settings.MonoFont)
+	end
 	if type(settings.Theme) == "string" and Themes[settings.Theme] then
 		for k, v in pairs(Themes[settings.Theme]) do
 			Theme[k] = v
@@ -4894,6 +4980,14 @@ function LyricsView.new(parent, opts)
 	return self
 end
 
+function LyricsView:SetFont(family)
+	self.font = family
+	local face = family and Font.new(family, Enum.FontWeight.Bold) or FONT_BOLD
+	for _, obj in pairs(self.slots) do
+		obj.Label.FontFace = face
+	end
+end
+
 function LyricsView:_alphaFor(slot)
 	return 1 - (1 - SLOT_FADE[slot]) * self.alpha
 end
@@ -4955,6 +5049,7 @@ function LyricsView:_make(text, slot)
 	local w, h = textWidth(text, LINE_SIZE, maxW)
 	obj.Label.Text = text
 	obj.Label.TextColor3 = self.Color
+	obj.Label.FontFace = self.font and Font.new(self.font, Enum.FontWeight.Bold) or FONT_BOLD
 	obj.Label.Size = UDim2.fromOffset(math.ceil(w) + 8, math.max(LINE_SIZE + 10, math.ceil(h) + 6))
 	obj.Label.Visible = true
 	obj.Grad.Offset = Vector2.new(slot < 0 and 0.5 or -0.5, 0)
@@ -5169,13 +5264,14 @@ end
 local LyricsWorld = {}
 LyricsWorld.__index = LyricsWorld
 
--- Spots around the character: { right, up, forward } in studs, before scaling
--- by distance. Forward is away from the camera, so the words sit in view.
-local WORLD_SPOTS = {
-	{ -10, 4, 7 }, { 10, 6, 9 }, { -8, 9.5, 13 }, { 9, 2.5, 6 }, { 0, 11, 15 }, { -11, 1.5, 5 }, { 11, 9, 12 },
-}
+-- Three spots that take turns, so the line that's leaving, the one being sung
+-- and the next one never share a spot: { right, up, extra depth } in studs at
+-- the default distance (22), scaled with the distance setting.
+local WORLD_SPOTS = { { -15, 4, 0 }, { 15, 7, 2 }, { 0, 16, 6 } }
+local WORLD_REF = 22
 local WORLD_PPS = 40 -- pixels per stud on the word panels
-local WORLD_W, WORLD_H = 22, 10 -- panel size in studs
+local WORLD_W, WORLD_H = 20, 10 -- panel size in studs
+local SPARKLE = "rbxasset://textures/particles/sparkles_main.dds"
 
 local function words(text)
 	local out = {}
@@ -5189,8 +5285,11 @@ function LyricsWorld.new(opts)
 	opts = opts or {}
 	local self = setmetatable({
 		lines = {}, objs = {}, pool = {}, want = false, playing = false, alpha = 0,
-		distance = tonumber(opts.Distance) or 12, height = tonumber(opts.Height) or 0,
+		distance = tonumber(opts.Distance) or WORLD_REF, height = tonumber(opts.Height) or 0,
 		size = tonumber(opts.Size) or 1, onTop = opts.OnTop == true, lit = opts.Lit == true,
+		effects = opts.Effects ~= false, font = opts.Font,
+		follow = opts.Follow or "Camera view", followSpeed = tonumber(opts.FollowSpeed) or 6,
+		turnSpeed = tonumber(opts.TurnSpeed) or 2.5, beat = 0,
 		maid = Maid.new(), world = true,
 	}, LyricsWorld)
 	self.folder = create("Folder", { Name = "DotframeLyrics3D" })
@@ -5200,24 +5299,27 @@ function LyricsWorld.new(opts)
 	return self
 end
 
--- Where the words hang: the character (or the camera's focus), smoothed.
-function LyricsWorld:_anchor()
+-- Where the words hang and which way "forward" is, by the Follow setting:
+-- "Camera view": around your character, facing where the camera looks.
+-- "Character facing": around your character, in front of where it faces.
+-- "Camera": around the camera itself.
+function LyricsWorld:_anchor(camCF)
 	local char = LocalPlayer and LocalPlayer.Character
 	local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
-	if root and root.Position then
-		return root.Position
+	local look = camCF.LookVector
+	if self.follow == "Camera" or not (root and root.Position) then
+		return camCF.Position, look
 	end
-	local cam = workspace.CurrentCamera
-	if cam and cam.CFrame then
-		return cam.CFrame.Position + cam.CFrame.LookVector * 12
+	if self.follow == "Character facing" and root.CFrame then
+		return root.Position, root.CFrame.LookVector
 	end
-	return nil
+	return root.Position, look
 end
 
 function LyricsWorld:_spot(index)
 	local s = WORLD_SPOTS[(index - 1) % #WORLD_SPOTS + 1]
-	local k = self.distance / 12
-	return s[1] * k, s[2] + self.height, s[3] * k
+	local k = self.distance / WORLD_REF
+	return s[1] * k, s[2] + self.height, self.distance + s[3] * k
 end
 
 function LyricsWorld:_make(text, index, kind)
@@ -5244,7 +5346,21 @@ function LyricsWorld:_make(text, index, kind)
 			Parent = obj.root,
 		})
 		obj.labels = {}
+		-- Effects: sparkles around the line and a light that glows on the world.
+		obj.sparks = create("ParticleEmitter", {
+			Texture = SPARKLE, Rate = 0, Lifetime = NumberRange.new(0.8, 1.6), Speed = NumberRange.new(0.5, 2.5),
+			SpreadAngle = Vector2.new(180, 180), LightEmission = 1, LightInfluence = 0, Enabled = true,
+			Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.45), NumberSequenceKeypoint.new(1, 0) }),
+			Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.1), NumberSequenceKeypoint.new(1, 1) }),
+			Parent = obj.part,
+		})
+		obj.light = create("PointLight", { Brightness = 0, Range = 18, Shadows = false, Parent = obj.part })
 	end
+	obj.sparks.Color = ColorSequence.new(Theme.Accent, Color3.new(1, 1, 1))
+	obj.sparks.Rate = 0
+	obj.light.Color = Theme.Accent
+	obj.light.Brightness = 0
+	obj.glow = 0
 	obj.gui.AlwaysOnTop = self.onTop
 	obj.gui.LightInfluence = self.lit and 1 or 0
 	obj.kind = kind or "line"
@@ -5252,6 +5368,8 @@ function LyricsWorld:_make(text, index, kind)
 	obj.alpha, obj.alphaTo = 0, 1
 	obj.rise, obj.riseTo = -2, 0
 	obj.size, obj.sizeTo = 0.8, 1
+	obj.back, obj.backTo = 0, 0
+	obj.leaving, obj.spot, obj.active = nil, nil, nil
 	obj.posed = false
 	obj.words = {}
 	local list = words(text)
@@ -5260,7 +5378,7 @@ function LyricsWorld:_make(text, index, kind)
 	end
 	local big = kind == "title" and 40 or (kind == "status" and 52 or 84)
 	local textSize = math.floor(big * self.size + 0.5)
-	local font = kind == "title" and FONT_MONO_BOLD or FONT_BOLD
+	local font = kind == "title" and FONT_MONO_BOLD or (self.font and Font.new(self.font, Enum.FontWeight.Bold) or FONT_BOLD)
 	local total = 0
 	for i, w in ipairs(list) do
 		local lbl = obj.labels[i]
@@ -5301,8 +5419,27 @@ end
 
 function LyricsWorld:_drop(obj)
 	if obj then
-		obj.alphaTo, obj.riseTo, obj.sizeTo = 0, 3, 1.05
+		obj.alphaTo, obj.riseTo, obj.sizeTo, obj.backTo = 0, 2.5, 1.05, 6
 		obj.leaving = true
+		self:_activate(obj, false)
+	end
+end
+
+-- The line being sung gets the effects: a burst of sparkles, a slow trickle
+-- of them, and a light in the accent colour.
+function LyricsWorld:_activate(obj, on)
+	obj.active = on
+	if not self.effects then
+		obj.sparks.Rate = 0
+		return
+	end
+	if on then
+		obj.sparks.Color = ColorSequence.new(Theme.Accent, Color3.new(1, 1, 1))
+		obj.light.Color = Theme.Accent
+		obj.sparks.Rate = 5
+		pcall(obj.sparks.Emit, obj.sparks, 24)
+	else
+		obj.sparks.Rate = 0
 	end
 end
 
@@ -5321,6 +5458,9 @@ function LyricsWorld:_highlight(obj, p)
 			w.state = state
 			w.op = state == 0 and 0.4 or 1
 			w.label.TextColor3 = state == 1 and Theme.Accent or Color3.new(1, 1, 1)
+			w.glowing = state == 1 and self.effects
+			w.stroke.Color = w.glowing and Theme.Accent or Color3.new(0, 0, 0)
+			w.stroke.Thickness = w.glowing and 7 or 4
 			if Anim.Reduce then
 				w.label.Pop.Scale = state == 1 and 1.15 or 1
 			else
@@ -5362,7 +5502,7 @@ end
 
 function LyricsWorld:_makeStatus(text)
 	local obj = self:_make(text, 1, "status")
-	obj.spot = { 0, 6 + self.height, 10 * self.distance / 12 }
+	obj.spot = { 0, 7 + self.height, self.distance }
 	return obj
 end
 
@@ -5389,7 +5529,7 @@ function LyricsWorld:SetTrack(name, artist)
 		self:_drop(self.titleObj)
 	end
 	local obj = self:_make("NOW PLAYING  " .. text, 5, "title")
-	obj.spot = { 0, 13 + self.height, 16 * self.distance / 12 }
+	obj.spot = { 0, 25 + self.height, self.distance + 8 * self.distance / WORLD_REF }
 	self.titleObj = obj
 	task.delay(4, function()
 		if self.titleObj == obj then
@@ -5433,6 +5573,39 @@ function LyricsWorld:SetPlacement(distance, height)
 	self.height = tonumber(height) or self.height
 end
 
+function LyricsWorld:SetTracking(mode, speed, turn)
+	if mode then
+		self.follow = mode
+		self._snap = true
+	end
+	self.followSpeed = tonumber(speed) or self.followSpeed
+	self.turnSpeed = tonumber(turn) or self.turnSpeed
+end
+
+function LyricsWorld:SetEffects(on)
+	self.effects = on and true or false
+	for _, obj in ipairs(self.objs) do
+		if obj.active then
+			self:_activate(obj, true)
+		end
+		for _, w in ipairs(obj.words) do
+			w.state = -1
+		end
+	end
+end
+
+function LyricsWorld:SetFont(family)
+	self.font = family
+	local face = family and Font.new(family, Enum.FontWeight.Bold) or FONT_BOLD
+	for _, obj in ipairs(self.objs) do
+		if obj.kind ~= "title" then
+			for _, w in ipairs(obj.words) do
+				w.label.FontFace = face
+			end
+		end
+	end
+end
+
 function LyricsWorld:SetStyle(size, onTop)
 	if size then
 		self.size = size
@@ -5451,6 +5624,7 @@ end
 -- Called about 30 times a second while the song plays.
 function LyricsWorld:Update(time, length, level)
 	self.lastTime = time
+	self.beat = tonumber(level) or 0
 	local lines = self.lines
 	if not self.want or #lines == 0 then
 		return
@@ -5473,6 +5647,7 @@ function LyricsWorld:Update(time, length, level)
 		if self.preview and self.preview.index == idx then
 			self.current, self.preview = self.preview, nil
 			self.current.alphaTo, self.current.sizeTo = 1, 1
+			self:_activate(self.current, true)
 		elseif self.preview then
 			self:_drop(self.preview)
 			self.preview = nil
@@ -5482,6 +5657,7 @@ function LyricsWorld:Update(time, length, level)
 		end
 		if idx > 0 and not self.current then
 			self.current = self:_make(lines[idx].Text or "", idx, "line")
+			self:_activate(self.current, true)
 		end
 		local nxt = lines[idx + 1]
 		if nxt and (nxt.Text or "") ~= "" then
@@ -5515,18 +5691,18 @@ function LyricsWorld:_step(dt)
 		return
 	end
 	if not self.pinned or not self.base then
-		local pos = self:_anchor()
-		local look = camCF.LookVector
+		local pos, look = self:_anchor(camCF)
 		local yaw = math.atan2(-look.X, -look.Z)
 		if self._snap or not self.base then
 			self._snap = false
 			self.base = { pos = pos, yaw = yaw }
-		elseif pos then
+		else
 			local b = self.base
-			local f = 1 - math.exp(-dt * 6)
-			b.pos = b.pos and b.pos:Lerp(pos, f) or pos
-			local d = (yaw - b.yaw + math.pi) % (2 * math.pi) - math.pi
-			b.yaw = b.yaw + d * (1 - math.exp(-dt * 2.5))
+			b.pos = b.pos:Lerp(pos, 1 - math.exp(-dt * self.followSpeed))
+			if self.turnSpeed > 0 then
+				local d = (yaw - b.yaw + math.pi) % (2 * math.pi) - math.pi
+				b.yaw = b.yaw + d * (1 - math.exp(-dt * self.turnSpeed))
+			end
 		end
 	end
 	local base = self.base
@@ -5542,6 +5718,12 @@ function LyricsWorld:_step(dt)
 		obj.alpha = obj.alpha + (obj.alphaTo - obj.alpha) * k
 		obj.rise = obj.rise + (obj.riseTo - obj.rise) * k
 		obj.size = obj.size + (obj.sizeTo - obj.size) * k
+		obj.back = obj.back + (obj.backTo - obj.back) * k
+		local glowTo = (obj.active and self.effects) and (2 + 2 * self.beat) * (self.playing and 1 or 0.4) or 0
+		obj.glow = obj.glow + (glowTo - obj.glow) * k
+		if math.abs(obj.light.Brightness - obj.glow) > 0.03 then
+			obj.light.Brightness = obj.glow
+		end
 		if obj.leaving and obj.alpha < 0.02 then
 			obj.part.Parent = nil
 			table.remove(self.objs, i)
@@ -5553,16 +5735,17 @@ function LyricsWorld:_step(dt)
 			else
 				r, u, f = self:_spot(obj.index)
 			end
-			local at = (frame * CFrame.new(r, u + obj.rise, -f)).Position
+			local at = (frame * CFrame.new(r, u + obj.rise, -(f + obj.back))).Position
 			obj.part.CFrame = CFrame.lookAt(at, Vector3.new(camPos.X, at.Y, camPos.Z))
-			obj.scale.Scale = obj.size
+			local pulse = (obj.active and self.effects and self.playing) and (1 + 0.05 * self.beat) or 1
+			obj.scale.Scale = obj.size * pulse
 			local a = obj.alpha * (obj.kind == "line" and dim or 1)
 			local key = math.floor(a * 50)
 			if key ~= obj.applied then
 				obj.applied = key
 				for _, w in ipairs(obj.words) do
 					w.label.TextTransparency = 1 - a * w.op
-					w.stroke.Transparency = 1 - a * w.op * 0.55
+					w.stroke.Transparency = 1 - a * w.op * (w.glowing and 0.35 or 0.55)
 				end
 			end
 		end
@@ -5595,7 +5778,11 @@ end
 
 function LyricsGroup.new(parent, opts)
 	local self = setmetatable({ parent = parent, opts = opts or {}, views = {}, state = { visible = false, playing = false } }, LyricsGroup)
-	self.screen = LyricsView.new(parent, opts)
+	self.opts.Font = fontFamily(self.opts.Font)
+	self.screen = LyricsView.new(parent, self.opts)
+	if self.opts.Font then
+		self.screen:SetFont(self.opts.Font)
+	end
 	self.mode = "Screen"
 	self:SetMode(self.opts.Mode or "Screen")
 	return self
@@ -5664,6 +5851,32 @@ function LyricsGroup:SetPlacement(distance, height)
 	self.opts.Height = height or self.opts.Height
 	if self.world3d then
 		self.world3d:SetPlacement(distance, height)
+	end
+end
+
+-- name: a font from Dotframe.Fonts, or nil to use the UI font.
+function LyricsGroup:SetFont(name)
+	local family = fontFamily(name)
+	self.opts.Font = family
+	self.screen:SetFont(family)
+	if self.world3d then
+		self.world3d:SetFont(family)
+	end
+end
+
+function LyricsGroup:SetTracking(mode, speed, turn)
+	self.opts.Follow = mode or self.opts.Follow
+	self.opts.FollowSpeed = speed or self.opts.FollowSpeed
+	self.opts.TurnSpeed = turn or self.opts.TurnSpeed
+	if self.world3d then
+		self.world3d:SetTracking(mode, speed, turn)
+	end
+end
+
+function LyricsGroup:SetEffects(on)
+	self.opts.Effects = on and true or false
+	if self.world3d then
+		self.world3d:SetEffects(on)
 	end
 end
 
@@ -6647,7 +6860,8 @@ function Tab:CreateMusicPlayer(s)
 	local view = LyricsGroup.new(win._gui and win._gui.Parent or LocalPlayer:FindFirstChildOfClass("PlayerGui"), {
 		Position = s.LyricsPosition, Color = s.LyricsColor, Mode = s.LyricsMode,
 		Distance = tonumber(s.LyricsDistance), Height = tonumber(s.LyricsHeight), Lit = s.LyricsLit,
-		Size = tonumber(s.LyricsSize), OnTop = s.LyricsOnTop,
+		Size = tonumber(s.LyricsSize), OnTop = s.LyricsOnTop, Font = s.LyricsFont, Effects = s.LyricsEffects,
+		Follow = s.LyricsFollow, FollowSpeed = tonumber(s.LyricsFollowSpeed), TurnSpeed = tonumber(s.LyricsTurnSpeed),
 	})
 	maid:Give(function()
 		view:Destroy()
@@ -7320,6 +7534,26 @@ function Tab:CreateMusicPlayer(s)
 			s.LyricsOnTop = onTop and true or false
 		end
 		view:SetStyle(tonumber(size), onTop)
+	end
+	-- Lyrics font: a name from Dotframe.Fonts ("Montserrat", "Bangers"...), or nil for the UI font.
+	function s:SetLyricsFont(name)
+		s.LyricsFont = name
+		view:SetFont(name)
+	end
+	-- 3D tracking. mode: "Camera view" (around your character, facing where the
+	-- camera looks), "Character facing" or "Camera". speed: how fast the words
+	-- catch up when you move (1-20). turn: how fast they swing around when you
+	-- turn (0 = they don't turn).
+	function s:SetLyricsTracking(mode, speed, turn)
+		s.LyricsFollow = mode or s.LyricsFollow
+		s.LyricsFollowSpeed = tonumber(speed) or s.LyricsFollowSpeed
+		s.LyricsTurnSpeed = tonumber(turn) or s.LyricsTurnSpeed
+		view:SetTracking(mode, tonumber(speed), tonumber(turn))
+	end
+	-- 3D effects: sparkles, a glowing light and the beat pulse.
+	function s:SetLyricsEffects(on)
+		s.LyricsEffects = on and true or false
+		view:SetEffects(on)
 	end
 	function s:SetLyricsDistance(distance, height)
 		s.LyricsDistance = tonumber(distance) or s.LyricsDistance
@@ -8576,8 +8810,25 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 	tab:CreateDropdown({ Name = "Lyrics show", Options = { "On screen", "In the world (3D)", "Both" }, CurrentOption = { startMode }, Flag = "Dotframe_MusicLyricsMode", Callback = function(opts)
 		player:SetLyricsMode(MODES[opts[1]] or "Screen")
 	end })
+	local lyricFonts = { "Same as UI" }
+	for _, n in ipairs(FONT_NAMES) do
+		table.insert(lyricFonts, n)
+	end
+	tab:CreateDropdown({ Name = "Lyrics font", Options = lyricFonts, CurrentOption = { settings.LyricsFont or "Same as UI" }, MultipleOptions = false, Flag = "Dotframe_MusicLyricsFont", Callback = function(opts)
+		local pick = opts[1]
+		player:SetLyricsFont(pick ~= "Same as UI" and pick or nil)
+	end })
 	local world = tab:CreateExpander({ Name = "3D lyrics", Description = "Big words around your character, no collisions", Icon = "camera" })
-	world:CreateSlider({ Name = "Distance", Range = { 6, 30 }, Increment = 1, Suffix = " studs", CurrentValue = tonumber(settings.LyricsDistance) or 12, Flag = "Dotframe_MusicLyricsDistance", Callback = function(v)
+	world:CreateDropdown({ Name = "Follow", Options = { "Camera view", "Character facing", "Camera" }, CurrentOption = { settings.LyricsFollow or "Camera view" }, MultipleOptions = false, Flag = "Dotframe_MusicLyricsFollow", Callback = function(opts)
+		player:SetLyricsTracking(opts[1], nil, nil)
+	end })
+	world:CreateSlider({ Name = "Follow speed", Range = { 1, 20 }, Increment = 1, CurrentValue = tonumber(settings.LyricsFollowSpeed) or 6, Flag = "Dotframe_MusicLyricsFollowSpeed", Callback = function(v)
+		player:SetLyricsTracking(nil, v, nil)
+	end })
+	world:CreateSlider({ Name = "Turn speed", Range = { 0, 10 }, Increment = 0.5, CurrentValue = tonumber(settings.LyricsTurnSpeed) or 2.5, Flag = "Dotframe_MusicLyricsTurnSpeed", Callback = function(v)
+		player:SetLyricsTracking(nil, nil, v)
+	end })
+	world:CreateSlider({ Name = "Distance", Range = { 8, 60 }, Increment = 1, Suffix = " studs", CurrentValue = tonumber(settings.LyricsDistance) or 22, Flag = "Dotframe_MusicLyricsDistance", Callback = function(v)
 		player:SetLyricsDistance(v, nil)
 	end })
 	world:CreateSlider({ Name = "Height", Range = { -6, 10 }, Increment = 0.5, Suffix = " studs", CurrentValue = tonumber(settings.LyricsHeight) or 0, Flag = "Dotframe_MusicLyricsHeight", Callback = function(v)
@@ -8589,6 +8840,9 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 	local worldCols = { world:CreateColumns(2) }
 	worldCols[1]:CreateToggle({ Name = "Show through walls", CurrentValue = settings.LyricsOnTop == true, Flag = "Dotframe_MusicLyricsOnTop", Callback = function(on)
 		player:SetLyricsStyle(nil, on)
+	end })
+	world:CreateToggle({ Name = "Effects (sparkles, glow, beat)", CurrentValue = settings.LyricsEffects ~= false, Flag = "Dotframe_MusicLyricsEffects", Callback = function(on)
+		player:SetLyricsEffects(on)
 	end })
 	worldCols[2]:CreateToggle({ Name = "Pin them here", CurrentValue = false, Flag = "Dotframe_MusicLyricsPin", Callback = function(on)
 		player:PinLyrics(on)
@@ -9132,6 +9386,27 @@ function WindowClass:CreateAppearanceTab(name, icon)
 	end })
 	tab:CreateSlider({ Name = "Window transparency", Range = { 0, 90 }, Increment = 5, Suffix = "%", CurrentValue = math.floor(Theme.BackgroundTransparency * 100 + 0.5), Flag = "Dotframe_Transparency", Callback = function(v)
 		self:SetTransparency(v / 100)
+	end })
+
+	tab:CreateSection("Fonts")
+	local function fontName(face, fallback)
+		local fam = face and face.Family or ""
+		for _, f in ipairs(FONT_LIST) do
+			if string.find(fam, "/" .. f[2] .. ".json", 1, true) then
+				return f[1]
+			end
+		end
+		return fallback
+	end
+	tab:CreateDropdown({ Name = "UI font", Options = FONT_NAMES, CurrentOption = { fontName(FONT_UI, "Gotham") }, MultipleOptions = false, Flag = "Dotframe_Font", Callback = function(opts)
+		if opts[1] then
+			setUiFonts(opts[1], nil)
+		end
+	end })
+	tab:CreateDropdown({ Name = "Label font", Options = FONT_NAMES, CurrentOption = { fontName(FONT_MONO, "Roboto Mono") }, MultipleOptions = false, Flag = "Dotframe_MonoFont", Callback = function(opts)
+		if opts[1] then
+			setUiFonts(nil, opts[1])
+		end
 	end })
 
 	tab:CreateSection("Background")
