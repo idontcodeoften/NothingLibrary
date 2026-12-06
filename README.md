@@ -129,6 +129,10 @@ local Music = Tab:CreateMusicPlayer({
 	Flag = "MusicVolume",        -- saves the volume
 	ShowLyrics = true,
 	LyricsPosition = "Bottom",   -- Bottom · Center · Top
+	LyricsMode = "Screen",       -- Screen · World (3D, in front of your camera) · Both
+	LyricsDistance = 10,         -- 3D: studs in front of the camera
+	LyricsHeight = -1.5,         -- 3D: studs up (+) or down (-)
+	LyricsLit = false,           -- 3D: true lets the game's lighting shade the text
 	LyricsOffset = 0,            -- seconds, if the lyrics run early or late
 	Loop = "All",                -- All · One · Off
 	Shuffle = false,
@@ -146,10 +150,11 @@ local Music = Tab:CreateMusicPlayer({
 - **The card:** cover art that shrinks a little while paused, title and artist that slide in on each change, a seek bar you can drag, shuffle, previous, play/pause, next, repeat (all, one, off), a lyrics switch, and volume. The controls are dot-matrix icons, so they need no image assets. On narrow rows the extra buttons hide.
 - **Visualizer:** a strip of dot columns along the bottom that rises with the music. Roblox only reports overall loudness (not frequencies), so the columns follow the loudness with some movement added.
 - **Lyrics on screen:** they stay up even when the menu is closed. The line being sung sits in the middle with the last line above and the next below. Lines slide up as the song goes on, and a bright sweep runs across the current line. Gaps show `• • •`. A "now playing" chip with small level bars sits on top. While paused, the lyrics dim.
-- **Lyrics formats:** LRC (`[mm:ss.xx] text`, several stamps per line work, word stamps are ignored), or plain text (one line each, spread over the song). `Lyrics = "auto"` fetches synced lyrics from lrclib.net using `Name` and `Artist`. That needs your executor's `HttpGet`.
+- **3D lyrics:** set `LyricsMode = "World"` (or **Lyrics show** in the Music tab) and the lyrics float in the world in front of your camera, on a see-through panel that glides after the camera as you turn. The panel has no collisions: it can't be touched, walked into or hit by raycasts, and it's only in the workspace while lyrics show. Things in the world can block it, like any 3D object. `"Both"` shows the screen and 3D lyrics together. `Music:PinLyrics(true)` leaves the panel where it is so you can walk around it; `Music:SetLyricsDistance(studs, height)` moves it closer or further.
+- **Lyrics formats:** LRC (`[mm:ss.xx] text`, several stamps per line work, word stamps are ignored), or plain text (one line each, spread over the song). `Lyrics = "auto"` finds synced lyrics on lrclib.net using `Name` and `Artist` (and the song length when known, to pick the right version). It tries the exact title and artist, then a looser search, and skips results whose title doesn't match. If nothing is found you see "No lyrics found" for a few seconds and a notification pointing to **Find lyrics**. Set `LyricsNotify = false` to turn the notification off.
 - **If audio won't load:** after 4 seconds you get a notification. If the song has lyrics, they play on a timer so you can still preview them. If the audio loads later, the lyrics switch back to following it.
-- **Methods:** `:Play(index)`, `:Pause()`, `:Toggle()`, `:Stop()`, `:Next()`, `:Previous()`, `:Seek(seconds)`, `:SetVolume(0–1)`, `:SetShuffle(bool)`, `:SetLoop("All"|"One"|"Off")`, `:SetLyricsVisible(bool)`, `:SetLyrics(text, index)`, `:AddTrack(track)`, `:SetTracks(list)`, `:GetTrack()`, `:GetTime()`. `.TrackChanged` is a signal and `.Sound` is the Sound. `Dotframe:ParseLyrics(text)` returns the parsed lines.
-- **Floating widget:** `Music:ShowWidget()` (or `Music:Pin()`), `Music:HideWidget()`. It's a "now playing" card you drag by its grip, separate from the menu, so it stays up when the menu is closed. Folded, it shows the cover, song, artist, progress and a play button. Tap the cover to unfold the full controls and visualizer. Its position and folded state save with the config. The tab card and the widget always show the same thing.
+- **Methods:** `:Play(index)`, `:Pause()`, `:Toggle()`, `:Stop()`, `:Next()`, `:Previous()`, `:Seek(seconds)`, `:SetVolume(0–1)`, `:SetShuffle(bool)`, `:SetLoop("All"|"One"|"Off")`, `:SetLyricsVisible(bool)`, `:SetLyrics(text, index)`, `:AddTrack(track)`, `:SetTracks(list)`, `:GetTrack()`, `:GetTime()`, `:GetNowPlaying()` (`{ Name, Artist, Duration, Source }` from any source), `:UseLyrics(text)` (use these lyrics for the song playing now, from any source), `:ForgetLyrics()`, `:SetLyricsMode(mode)`, `:PinLyrics(bool)`, `:SetLyricsDistance(studs, height)`, `:GetPcApps()`, `:SetPcFollow(app)`. `.TrackChanged` is a signal and `.Sound` is the Sound. `Dotframe:ParseLyrics(text)` returns the parsed lines.
+- **Floating widget:** `Music:ShowWidget()` (or `Music:Pin()`), `Music:HideWidget()`. It's a "now playing" card you drag by its grip, separate from the menu, so it stays up when the menu is closed. Folded, it shows the cover, song, artist, progress, a play button and an arrow. Tap the arrow (or the cover) to unfold the full controls and visualizer. The controls hide fully while folded, and on narrow widths the volume bar, then the volume button, then shuffle and repeat drop out so nothing overlaps. Its position and folded state save with the config. The tab card and the widget always show the same thing.
 - **Performance:** the update loop only runs while something plays, at 30 times a second. A view only updates while it's on screen: the card when its tab is open, the widget when it's shown. A visualizer dot only changes when its level changes.
 
 ### Where the music comes from
@@ -161,7 +166,9 @@ local Music = Tab:CreateMusicPlayer({
 | `"Songs"` | Your `Tracks` (Roblox audio ids or local files) inside Roblox | From each track's `Lyrics` |
 | `"PC"` | Whatever Windows is playing: Spotify, SoundCloud or YouTube in a browser, most apps. Needs the helper below. | Fetched from lrclib.net, timed to the app |
 | `"Spotify"` | Whatever you play in Spotify on your PC or phone. Roblox can't play Spotify's audio, so the sound comes from Spotify. | Fetched from lrclib.net for each song, timed to Spotify |
-| `"Lyrics"` | Nothing, just a timer (for SoundCloud, YouTube or any other app) | The lyrics you picked in **Find lyrics** |
+| `"Lyrics"` | Nothing, just a timer | The lyrics you picked in **Find lyrics**, when nothing else is playing |
+
+With every source, lyrics are found by themselves when the song changes. If they're wrong or missing, use **Find lyrics** (below).
 
 ### This PC (Windows helper, no account needed)
 
@@ -178,9 +185,11 @@ What you get:
 
 Notes:
 - **Windows 10 (1809+) or 11 only.** The helper uses Windows PowerShell 5.1, which every Windows PC has. If started from PowerShell 7 it restarts itself in 5.1.
+- **Spotify not detected?** In the Spotify desktop app, open Settings, then Display, and turn on **Show desktop overlay when using media keys**. Without it Spotify doesn't tell Windows what's playing, so the helper can't see it.
+- **Several apps playing:** the helper follows whatever is playing. To always follow one app (for example Spotify while YouTube is open), open **Use music from this PC**, press **Find apps playing music** and pick it under **Follow app**. The helper's window also lists the apps it can see. In code: `Music:GetPcApps()`, `Music:SetPcFollow("spotify")`, `Music:SetPcFollow("auto")`.
 - **Apps that don't share the position:** some apps (often browsers) don't share how far into the song you are. Then the lyrics start when the song changes, and **Lyrics timing** fixes drift.
 - **Blocked file types:** some executors won't write `.bat` or `.ps1` files. Dotframe then saves them with `.txt` added and tells you to remove it.
-- **What the helper touches:** it only reads and writes files in its own folder: `nowplaying.json`, `command.txt` and cover images. It sends nothing over the internet.
+- **What the helper touches:** it only reads and writes files in its own folder: `nowplaying.json`, `command.txt`, `follow.txt` and cover images. It sends nothing over the internet.
 - **Copies:** `DotframeNowPlaying.ps1` and `Start-NowPlaying.bat` are also in this repo. To run them from somewhere else, add `-Folder "<workspace>\Dotframe\NowPlaying"`.
 - **In code:** `Music:SetSource("PC")`, `Dotframe:InstallNowPlayingHelper()`.
 
@@ -188,7 +197,7 @@ Notes:
 
 Dotframe reads what you're playing through Spotify's official Web API, every 2 seconds, and counts smoothly in between. Skips and seeks in Spotify show up within about 2 seconds.
 
-- **Needs Spotify Premium:** since February 2026, Spotify developer apps only work when the account that made the app has Premium. Without it, the dashboard won't let you tick **Web API**, and the Spotify source can't be used. Use **Find lyrics** instead.
+- **Needs Spotify Premium:** since February 2026, Spotify developer apps only work when the account that made the app has Premium. Without it, the dashboard won't let you tick **Web API**, and the Spotify source can't be used. Use **This PC** instead: it reads Spotify through Windows with no account needed, and lyrics are found for each song by themselves.
 - **With Premium:** you get song info, cover, timing and lyrics, and the buttons on the card and widget control Spotify: play/pause, next, previous, seek, shuffle, repeat and volume.
 - **Other Spotify limits:** one development app per developer account, and up to 5 users added to the app. Spotify can also block an action (for example, with no device active); the buttons then dim after the first refusal.
 - **Setup, once** (the Music tab walks you through it):
@@ -199,14 +208,14 @@ Dotframe reads what you're playing through Spotify's official Web API, every 2 s
 - **Needs:** your executor's `request` function (for logging in and the Spotify API) and `HttpGet` (lyrics, cover art). Cover art is saved to `Dotframe/Cache` and shown through `getcustomasset`.
 - **In code:** `Dotframe.Spotify.IsConnected()`, `.Connect(clientId, clientSecret, addressOrCode)`, `.Forget()`, `.Api(method, path)`.
 
-### SoundCloud and other apps
+### Find lyrics (wrong or missing lyrics, any app)
 
-SoundCloud has no lyrics, and it closed sign-ups for new developer apps, so Dotframe can't read what you play there. Instead, **Find lyrics** works with any app:
-1. Search the song name and artist (lrclib.net).
-2. Pick the right result.
-3. Press **Start** when the song starts.
+Lyrics are found by themselves for every source. When they're wrong or missing:
+1. Press **Search playing song**. It fills in the song that's playing now and searches lrclib.net. Or type a name and press **Search**.
+2. Tap a result. It's used straight away for the song playing now, stays in sync with it, and is remembered for that song until you close the game. **Find again** goes back to the automatic lyrics.
+3. If nothing is playing (for example a SoundCloud tab without the PC helper), press **Start on a timer** when the song starts. **Lyrics timing** (Earlier / Later) fixes drift.
 
-If the lyrics drift, use **Lyrics timing** (Earlier / Later). From code: `Dotframe:SearchLyrics(query)`, `Music:ShowLyrics(text, { Name, Artist, Duration })`, `Music:NudgeLyrics(seconds)`, `Music:SetLyricsOffset(seconds)`.
+From code: `Dotframe:SearchLyrics(query)` returns `{ Name, Artist, Duration, Lyrics, Synced }` results, then `Music:UseLyrics(result.Lyrics)`. `Music:ShowLyrics(text, { Name, Artist, Duration })` always starts a timer. Also `Music:NudgeLyrics(seconds)` and `Music:SetLyricsOffset(seconds)`.
 
 ## Columns
 
