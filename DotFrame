@@ -4841,50 +4841,22 @@ function LyricsView.new(parent, opts)
 	opts = opts or {}
 	local self = setmetatable({ slots = {}, pool = {}, lines = {}, alpha = 0, want = false, playing = false, maid = Maid.new() }, LyricsView)
 	self.Color = opts.Color or Color3.new(1, 1, 1)
-	if opts.World then
-		-- 3D lyrics: a see-through panel in the world that floats in front of the
-		-- camera. It has no collisions and can't be touched or hit by raycasts.
-		self.world = true
-		self.distance = opts.Distance or 10
-		self.height = opts.Height or -1.5
-		self.part = create("Part", {
-			Name = "DotframeLyrics3D", Anchored = true, CanCollide = false, CanTouch = false,
-			CastShadow = false, Transparency = 1, Size = Vector3.new(14, 4, 0.05),
-		})
-		pcall(function()
-			self.part.CanQuery = false -- only allowed once CanCollide is off
-		end)
-		self.gui = create("SurfaceGui", {
-			Name = "DotframeLyrics", Face = Enum.NormalId.Back, SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud,
-			PixelsPerStud = 64, LightInfluence = opts.Lit and 1 or 0, Brightness = 1.5, AlwaysOnTop = false,
-			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, ResetOnSpawn = false, Enabled = false,
-			Adornee = self.part, Parent = parent,
-		})
-		self.holder = create("Frame", {
-			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, -40, 0, 196),
-			BackgroundTransparency = 1, Parent = self.gui,
-		})
-		self.maid:Give(RunService.RenderStepped:Connect(function(dt)
-			self:_follow(dt)
-		end))
-	else
-		self.gui = create("ScreenGui", {
-			Name = "DotframeLyrics", ResetOnSpawn = false, DisplayOrder = 65, IgnoreGuiInset = true,
-			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Enabled = false, Parent = parent,
-		})
-		local where = opts.Position or "Bottom"
-		local ay, sy, oy = 1, 1, -28
-		if where == "Center" then
-			ay, sy, oy = 0.5, 0.5, 0
-		elseif where == "Top" then
-			ay, sy, oy = 0, 0, 56
-		end
-		self.holder = create("Frame", {
-			AnchorPoint = Vector2.new(0.5, ay), Position = UDim2.new(0.5, 0, sy, oy), Size = UDim2.new(0.92, 0, 0, 196),
-			BackgroundTransparency = 1, Parent = self.gui,
-		})
-		create("UISizeConstraint", { MaxSize = Vector2.new(860, 196), Parent = self.holder })
+	self.gui = create("ScreenGui", {
+		Name = "DotframeLyrics", ResetOnSpawn = false, DisplayOrder = 65, IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Enabled = false, Parent = parent,
+	})
+	local where = opts.Position or "Bottom"
+	local ay, sy, oy = 1, 1, -28
+	if where == "Center" then
+		ay, sy, oy = 0.5, 0.5, 0
+	elseif where == "Top" then
+		ay, sy, oy = 0, 0, 56
 	end
+	self.holder = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, ay), Position = UDim2.new(0.5, 0, sy, oy), Size = UDim2.new(0.92, 0, 0, 196),
+		BackgroundTransparency = 1, Parent = self.gui,
+	})
+	create("UISizeConstraint", { MaxSize = Vector2.new(860, 196), Parent = self.holder })
 
 	-- Now playing chip.
 	local chip = create("Frame", {
@@ -4920,45 +4892,6 @@ function LyricsView.new(parent, opts)
 		Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0, 162), BackgroundTransparency = 1, Parent = self.holder,
 	})
 	return self
-end
-
--- 3D mode: glide to a spot in front of the camera (or stay put when pinned).
-function LyricsView:_target()
-	local cam = workspace.CurrentCamera
-	local cf = cam and cam.CFrame
-	if not cf then
-		return nil
-	end
-	return cf * CFrame.new(0, self.height, -self.distance)
-end
-
-function LyricsView:_follow(dt)
-	local part = self.part
-	if not part or not self.gui.Enabled or self.pinned then
-		return
-	end
-	local goal = self:_target()
-	if not goal then
-		return
-	end
-	if self._snap then
-		self._snap = false
-		part.CFrame = goal
-	else
-		part.CFrame = part.CFrame:Lerp(goal, 1 - math.exp(-(dt or 0.016) * 7))
-	end
-end
-
-function LyricsView:SetPinned(on)
-	self.pinned = on and true or false
-	if not self.pinned then
-		self._snap = false
-	end
-end
-
-function LyricsView:SetPlacement(distance, height)
-	self.distance = distance or self.distance
-	self.height = height or self.height
 end
 
 function LyricsView:_alphaFor(slot)
@@ -5141,10 +5074,6 @@ function LyricsView:_fade()
 	end
 	self.alpha = target
 	if target > 0 then
-		if self.part and not self.part.Parent then
-			self._snap = not self.pinned
-			self.part.Parent = workspace
-		end
 		self.gui.Enabled = true
 	end
 	for k = -1, 1 do
@@ -5164,9 +5093,6 @@ function LyricsView:_fade()
 		task.delay(0.45, function()
 			if self._hideToken == token and self.alpha == 0 then
 				self.gui.Enabled = false
-				if self.part then
-					self.part.Parent = nil
-				end
 			end
 		end)
 	end
@@ -5234,9 +5160,425 @@ end
 function LyricsView:Destroy()
 	self.maid:Clean()
 	self.gui:Destroy()
-	if self.part then
-		self.part:Destroy()
+end
+
+-- 3D lyrics: big words floating in the world around your character. Each line
+-- gets its own spot (left, right, up high...), the words light up as they're
+-- sung, and finished lines drift up and fade. The words follow your character
+-- at a distance and turn to face the camera. Nothing has collisions.
+local LyricsWorld = {}
+LyricsWorld.__index = LyricsWorld
+
+-- Spots around the character: { right, up, forward } in studs, before scaling
+-- by distance. Forward is away from the camera, so the words sit in view.
+local WORLD_SPOTS = {
+	{ -10, 4, 7 }, { 10, 6, 9 }, { -8, 9.5, 13 }, { 9, 2.5, 6 }, { 0, 11, 15 }, { -11, 1.5, 5 }, { 11, 9, 12 },
+}
+local WORLD_PPS = 40 -- pixels per stud on the word panels
+local WORLD_W, WORLD_H = 22, 10 -- panel size in studs
+
+local function words(text)
+	local out = {}
+	for w in string.gmatch(text, "%S+") do
+		table.insert(out, w)
 	end
+	return out
+end
+
+function LyricsWorld.new(opts)
+	opts = opts or {}
+	local self = setmetatable({
+		lines = {}, objs = {}, pool = {}, want = false, playing = false, alpha = 0,
+		distance = tonumber(opts.Distance) or 12, height = tonumber(opts.Height) or 0,
+		size = tonumber(opts.Size) or 1, onTop = opts.OnTop == true, lit = opts.Lit == true,
+		maid = Maid.new(), world = true,
+	}, LyricsWorld)
+	self.folder = create("Folder", { Name = "DotframeLyrics3D" })
+	self.maid:Give(RunService.RenderStepped:Connect(function(dt)
+		self:_step(dt)
+	end))
+	return self
+end
+
+-- Where the words hang: the character (or the camera's focus), smoothed.
+function LyricsWorld:_anchor()
+	local char = LocalPlayer and LocalPlayer.Character
+	local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+	if root and root.Position then
+		return root.Position
+	end
+	local cam = workspace.CurrentCamera
+	if cam and cam.CFrame then
+		return cam.CFrame.Position + cam.CFrame.LookVector * 12
+	end
+	return nil
+end
+
+function LyricsWorld:_spot(index)
+	local s = WORLD_SPOTS[(index - 1) % #WORLD_SPOTS + 1]
+	local k = self.distance / 12
+	return s[1] * k, s[2] + self.height, s[3] * k
+end
+
+function LyricsWorld:_make(text, index, kind)
+	local obj = table.remove(self.pool)
+	if not obj then
+		obj = {}
+		obj.part = create("Part", {
+			Name = "Line", Anchored = true, CanCollide = false, CanTouch = false, CastShadow = false,
+			Transparency = 1, Size = Vector3.new(WORLD_W, WORLD_H, 0.05),
+		})
+		pcall(function()
+			obj.part.CanQuery = false -- only allowed once CanCollide is off
+		end)
+		obj.gui = create("SurfaceGui", {
+			Face = Enum.NormalId.Front, SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud, PixelsPerStud = WORLD_PPS,
+			LightInfluence = self.lit and 1 or 0, Brightness = 2, AlwaysOnTop = self.onTop, ResetOnSpawn = false,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = obj.part,
+		})
+		obj.root = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = obj.gui })
+		obj.scale = create("UIScale", { Parent = obj.root })
+		create("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal, Wraps = true, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+			VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 18), SortOrder = Enum.SortOrder.LayoutOrder,
+			Parent = obj.root,
+		})
+		obj.labels = {}
+	end
+	obj.gui.AlwaysOnTop = self.onTop
+	obj.gui.LightInfluence = self.lit and 1 or 0
+	obj.kind = kind or "line"
+	obj.index = index
+	obj.alpha, obj.alphaTo = 0, 1
+	obj.rise, obj.riseTo = -2, 0
+	obj.size, obj.sizeTo = 0.8, 1
+	obj.posed = false
+	obj.words = {}
+	local list = words(text)
+	if #list == 0 then
+		list = { "•", "•", "•" }
+	end
+	local big = kind == "title" and 40 or (kind == "status" and 52 or 84)
+	local textSize = math.floor(big * self.size + 0.5)
+	local font = kind == "title" and FONT_MONO_BOLD or FONT_BOLD
+	local total = 0
+	for i, w in ipairs(list) do
+		local lbl = obj.labels[i]
+		if not lbl then
+			lbl = create("TextLabel", {
+				AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1,
+				TextTransparency = 1, LayoutOrder = i, Parent = obj.root,
+			})
+			create("UIStroke", { Name = "Glow", Thickness = 4, Color = Color3.new(0, 0, 0), Transparency = 1, Parent = lbl })
+			create("UIScale", { Name = "Pop", Parent = lbl })
+			obj.labels[i] = lbl
+		end
+		lbl.Visible = true
+		lbl.Text = w
+		lbl.FontFace = font
+		lbl.TextSize = textSize
+		lbl.TextColor3 = Color3.new(1, 1, 1)
+		lbl.Pop.Scale = 1
+		total = total + #w + 1
+		obj.words[i] = { label = lbl, stroke = lbl.Glow, len = #w + 1, op = kind == "line" and 0.4 or 1, state = -1 }
+	end
+	for i = #list + 1, #obj.labels do
+		obj.labels[i].Visible = false
+	end
+	-- Each word gets a share of the line's time by its length.
+	local acc = 0
+	for _, w in ipairs(obj.words) do
+		w.from = acc / total
+		acc = acc + w.len
+		w.to = acc / total
+	end
+	obj.applied = nil
+	obj.part.Parent = self.folder
+	table.insert(self.objs, obj)
+	self:_show()
+	return obj
+end
+
+function LyricsWorld:_drop(obj)
+	if obj then
+		obj.alphaTo, obj.riseTo, obj.sizeTo = 0, 3, 1.05
+		obj.leaving = true
+	end
+end
+
+function LyricsWorld:_show()
+	if self.want and #self.objs > 0 and not self.folder.Parent then
+		self.folder.Parent = workspace
+	end
+end
+
+-- Sung words solid white, the word being sung in the accent colour and a bit
+-- bigger, the rest faint.
+function LyricsWorld:_highlight(obj, p)
+	for _, w in ipairs(obj.words) do
+		local state = p >= w.to and 2 or (p >= w.from and 1 or 0)
+		if state ~= w.state then
+			w.state = state
+			w.op = state == 0 and 0.4 or 1
+			w.label.TextColor3 = state == 1 and Theme.Accent or Color3.new(1, 1, 1)
+			if Anim.Reduce then
+				w.label.Pop.Scale = state == 1 and 1.15 or 1
+			else
+				Anim.to(w.label.Pop, { Scale = state == 1 and 1.15 or 1 }, 0.25)
+			end
+			obj.applied = nil
+		end
+	end
+end
+
+function LyricsWorld:_find(time)
+	local idx = 0
+	for i, l in ipairs(self.lines) do
+		if l.Time and l.Time <= time then
+			idx = i
+		else
+			break
+		end
+	end
+	return idx
+end
+
+function LyricsWorld:_clearLines()
+	self.current, self.preview = nil, nil
+	for _, obj in ipairs(self.objs) do
+		if obj.kind ~= "title" then
+			self:_drop(obj)
+		end
+	end
+end
+
+function LyricsWorld:SetLyrics(text)
+	self:_clearLines()
+	self.statusObj = nil
+	self.lines, self.synced = parseLyrics(text)
+	self.timed = self.synced
+	self.index = nil
+end
+
+function LyricsWorld:_makeStatus(text)
+	local obj = self:_make(text, 1, "status")
+	obj.spot = { 0, 6 + self.height, 10 * self.distance / 12 }
+	return obj
+end
+
+function LyricsWorld:SetStatus(text)
+	self:_clearLines()
+	self.lines, self.index = {}, nil
+	self.statusObj = nil
+	if text and self.want then
+		self.statusObj = self:_makeStatus(text)
+	end
+	self.statusText = text
+end
+
+function LyricsWorld:SetTrack(name, artist)
+	local text = string.upper(tostring(name or ""))
+	if artist and artist ~= "" then
+		text = text .. "  ·  " .. string.upper(artist)
+	end
+	self.trackText = text
+	if not self.want or text == "" then
+		return
+	end
+	if self.titleObj then
+		self:_drop(self.titleObj)
+	end
+	local obj = self:_make("NOW PLAYING  " .. text, 5, "title")
+	obj.spot = { 0, 13 + self.height, 16 * self.distance / 12 }
+	self.titleObj = obj
+	task.delay(4, function()
+		if self.titleObj == obj then
+			self:_drop(obj)
+			self.titleObj = nil
+		end
+	end)
+end
+
+function LyricsWorld:SetVisible(on)
+	on = on and true or false
+	if on == self.want then
+		return
+	end
+	self.want = on
+	if on then
+		self._snap = true
+		self.index = nil
+		if self.statusText and #self.lines == 0 then
+			self.statusObj = self:_makeStatus(self.statusText)
+		end
+		self:_show()
+	else
+		for _, obj in ipairs(self.objs) do
+			self:_drop(obj)
+		end
+		self.current, self.preview, self.titleObj, self.statusObj = nil, nil, nil, nil
+	end
+end
+
+function LyricsWorld:SetPlaying(on)
+	self.playing = on and true or false
+end
+
+function LyricsWorld:SetPinned(on)
+	self.pinned = on and true or false
+end
+
+function LyricsWorld:SetPlacement(distance, height)
+	self.distance = tonumber(distance) or self.distance
+	self.height = tonumber(height) or self.height
+end
+
+function LyricsWorld:SetStyle(size, onTop)
+	if size then
+		self.size = size
+	end
+	if onTop ~= nil then
+		self.onTop = onTop and true or false
+		for _, obj in ipairs(self.objs) do
+			obj.gui.AlwaysOnTop = self.onTop
+		end
+		for _, obj in ipairs(self.pool) do
+			obj.gui.AlwaysOnTop = self.onTop
+		end
+	end
+end
+
+-- Called about 30 times a second while the song plays.
+function LyricsWorld:Update(time, length, level)
+	self.lastTime = time
+	local lines = self.lines
+	if not self.want or #lines == 0 then
+		return
+	end
+	if not self.timed then
+		if not length or length <= 0 then
+			return
+		end
+		local n = #lines
+		for i, l in ipairs(lines) do
+			l.Time = 2 + (i - 1) * (length - 6) / n
+		end
+		self.timed = true
+	end
+	local idx = self:_find(time)
+	if idx ~= self.index then
+		self.index = idx
+		local old = self.current
+		self.current = nil
+		if self.preview and self.preview.index == idx then
+			self.current, self.preview = self.preview, nil
+			self.current.alphaTo, self.current.sizeTo = 1, 1
+		elseif self.preview then
+			self:_drop(self.preview)
+			self.preview = nil
+		end
+		if old and old ~= self.current then
+			self:_drop(old)
+		end
+		if idx > 0 and not self.current then
+			self.current = self:_make(lines[idx].Text or "", idx, "line")
+		end
+		local nxt = lines[idx + 1]
+		if nxt and (nxt.Text or "") ~= "" then
+			local obj = self:_make(nxt.Text, idx + 1, "line")
+			obj.alphaTo, obj.sizeTo = 0.45, 0.85
+			self.preview = obj
+		end
+	end
+	local cur = self.current
+	if cur then
+		local start = lines[idx] and lines[idx].Time or 0
+		local finish = lines[idx + 1] and lines[idx + 1].Time or (start + 4)
+		local p = math.clamp((time - start) / math.max(0.3, (finish - start) * 0.9), 0, 1)
+		self:_highlight(cur, p)
+	end
+end
+
+-- Every frame while words are out: follow the character, face the camera,
+-- and run the fade / rise / grow animations.
+function LyricsWorld:_step(dt)
+	if #self.objs == 0 then
+		if self.folder.Parent then
+			self.folder.Parent = nil
+		end
+		return
+	end
+	dt = dt or 1 / 60
+	local cam = workspace.CurrentCamera
+	local camCF = cam and cam.CFrame
+	if not camCF then
+		return
+	end
+	if not self.pinned or not self.base then
+		local pos = self:_anchor()
+		local look = camCF.LookVector
+		local yaw = math.atan2(-look.X, -look.Z)
+		if self._snap or not self.base then
+			self._snap = false
+			self.base = { pos = pos, yaw = yaw }
+		elseif pos then
+			local b = self.base
+			local f = 1 - math.exp(-dt * 6)
+			b.pos = b.pos and b.pos:Lerp(pos, f) or pos
+			local d = (yaw - b.yaw + math.pi) % (2 * math.pi) - math.pi
+			b.yaw = b.yaw + d * (1 - math.exp(-dt * 2.5))
+		end
+	end
+	local base = self.base
+	if not base or not base.pos then
+		return
+	end
+	local frame = CFrame.new(base.pos) * CFrame.Angles(0, base.yaw, 0)
+	local camPos = camCF.Position
+	local k = 1 - math.exp(-dt * 8)
+	local dim = self.playing and 1 or 0.55
+	for i = #self.objs, 1, -1 do
+		local obj = self.objs[i]
+		obj.alpha = obj.alpha + (obj.alphaTo - obj.alpha) * k
+		obj.rise = obj.rise + (obj.riseTo - obj.rise) * k
+		obj.size = obj.size + (obj.sizeTo - obj.size) * k
+		if obj.leaving and obj.alpha < 0.02 then
+			obj.part.Parent = nil
+			table.remove(self.objs, i)
+			table.insert(self.pool, obj)
+		else
+			local r, u, f
+			if obj.spot then
+				r, u, f = obj.spot[1], obj.spot[2], obj.spot[3]
+			else
+				r, u, f = self:_spot(obj.index)
+			end
+			local at = (frame * CFrame.new(r, u + obj.rise, -f)).Position
+			obj.part.CFrame = CFrame.lookAt(at, Vector3.new(camPos.X, at.Y, camPos.Z))
+			obj.scale.Scale = obj.size
+			local a = obj.alpha * (obj.kind == "line" and dim or 1)
+			local key = math.floor(a * 50)
+			if key ~= obj.applied then
+				obj.applied = key
+				for _, w in ipairs(obj.words) do
+					w.label.TextTransparency = 1 - a * w.op
+					w.stroke.Transparency = 1 - a * w.op * 0.55
+				end
+			end
+		end
+	end
+end
+
+function LyricsWorld:Destroy()
+	self.maid:Clean()
+	for _, obj in ipairs(self.objs) do
+		obj.part:Destroy()
+	end
+	for _, obj in ipairs(self.pool) do
+		obj.part:Destroy()
+	end
+	self.objs, self.pool = {}, {}
+	self.folder:Destroy()
 end
 
 -- Sends lyrics to the on-screen view, the 3D view, or both, and keeps them in
@@ -5261,12 +5603,7 @@ end
 
 function LyricsGroup:_world()
 	if not self.world3d then
-		local o = {}
-		for k, v in pairs(self.opts) do
-			o[k] = v
-		end
-		o.World = true
-		self.world3d = LyricsView.new(self.parent, o)
+		self.world3d = LyricsWorld.new(self.opts)
 		if self.pinned then
 			self.world3d:SetPinned(true)
 		end
@@ -5327,6 +5664,18 @@ function LyricsGroup:SetPlacement(distance, height)
 	self.opts.Height = height or self.opts.Height
 	if self.world3d then
 		self.world3d:SetPlacement(distance, height)
+	end
+end
+
+function LyricsGroup:SetStyle(size, onTop)
+	if size then
+		self.opts.Size = size
+	end
+	if onTop ~= nil then
+		self.opts.OnTop = onTop
+	end
+	if self.world3d then
+		self.world3d:SetStyle(size, onTop)
 	end
 end
 
@@ -6298,6 +6647,7 @@ function Tab:CreateMusicPlayer(s)
 	local view = LyricsGroup.new(win._gui and win._gui.Parent or LocalPlayer:FindFirstChildOfClass("PlayerGui"), {
 		Position = s.LyricsPosition, Color = s.LyricsColor, Mode = s.LyricsMode,
 		Distance = tonumber(s.LyricsDistance), Height = tonumber(s.LyricsHeight), Lit = s.LyricsLit,
+		Size = tonumber(s.LyricsSize), OnTop = s.LyricsOnTop,
 	})
 	maid:Give(function()
 		view:Destroy()
@@ -6961,6 +7311,15 @@ function Tab:CreateMusicPlayer(s)
 	end
 	function s:PinLyrics(on)
 		view:SetPinned(on ~= false)
+	end
+	-- 3D words: size (1 = normal, 2 = twice as big) and whether they show
+	-- through walls.
+	function s:SetLyricsStyle(size, onTop)
+		s.LyricsSize = tonumber(size) or s.LyricsSize
+		if onTop ~= nil then
+			s.LyricsOnTop = onTop and true or false
+		end
+		view:SetStyle(tonumber(size), onTop)
 	end
 	function s:SetLyricsDistance(distance, height)
 		s.LyricsDistance = tonumber(distance) or s.LyricsDistance
@@ -8217,15 +8576,22 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 	tab:CreateDropdown({ Name = "Lyrics show", Options = { "On screen", "In the world (3D)", "Both" }, CurrentOption = { startMode }, Flag = "Dotframe_MusicLyricsMode", Callback = function(opts)
 		player:SetLyricsMode(MODES[opts[1]] or "Screen")
 	end })
-	local world = tab:CreateExpander({ Name = "3D lyrics", Description = "Float in front of your camera, no collisions", Icon = "camera" })
-	world:CreateToggle({ Name = "Pin them here", CurrentValue = false, Flag = "Dotframe_MusicLyricsPin", Callback = function(on)
-		player:PinLyrics(on)
-	end })
-	world:CreateSlider({ Name = "Distance", Range = { 4, 30 }, Increment = 1, Suffix = " studs", CurrentValue = tonumber(settings.LyricsDistance) or 10, Flag = "Dotframe_MusicLyricsDistance", Callback = function(v)
+	local world = tab:CreateExpander({ Name = "3D lyrics", Description = "Big words around your character, no collisions", Icon = "camera" })
+	world:CreateSlider({ Name = "Distance", Range = { 6, 30 }, Increment = 1, Suffix = " studs", CurrentValue = tonumber(settings.LyricsDistance) or 12, Flag = "Dotframe_MusicLyricsDistance", Callback = function(v)
 		player:SetLyricsDistance(v, nil)
 	end })
-	world:CreateSlider({ Name = "Height", Range = { -6, 6 }, Increment = 0.5, Suffix = " studs", CurrentValue = tonumber(settings.LyricsHeight) or -1.5, Flag = "Dotframe_MusicLyricsHeight", Callback = function(v)
+	world:CreateSlider({ Name = "Height", Range = { -6, 10 }, Increment = 0.5, Suffix = " studs", CurrentValue = tonumber(settings.LyricsHeight) or 0, Flag = "Dotframe_MusicLyricsHeight", Callback = function(v)
 		player:SetLyricsDistance(nil, v)
+	end })
+	world:CreateSlider({ Name = "Word size", Range = { 50, 200 }, Increment = 10, Suffix = "%", CurrentValue = math.floor((tonumber(settings.LyricsSize) or 1) * 100 + 0.5), Flag = "Dotframe_MusicLyricsSize", Callback = function(v)
+		player:SetLyricsStyle(v / 100, nil)
+	end })
+	local worldCols = { world:CreateColumns(2) }
+	worldCols[1]:CreateToggle({ Name = "Show through walls", CurrentValue = settings.LyricsOnTop == true, Flag = "Dotframe_MusicLyricsOnTop", Callback = function(on)
+		player:SetLyricsStyle(nil, on)
+	end })
+	worldCols[2]:CreateToggle({ Name = "Pin them here", CurrentValue = false, Flag = "Dotframe_MusicLyricsPin", Callback = function(on)
+		player:PinLyrics(on)
 	end })
 	local timing = tab:CreateExpander({ Name = "Lyrics timing", Description = "If the lyrics run early or late", Icon = "clock" })
 	local offsetLabel = timing:CreateLabel("Offset: 0.0 s")
