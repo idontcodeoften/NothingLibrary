@@ -4502,6 +4502,8 @@ local DOT_ICONS = {
 	volume = { "0001000", "0011010", "1111001", "1111001", "1111001", "0011010", "0001000" },
 	mute = { "0001000", "0011000", "1111101", "1111010", "1111101", "0011000", "0001000" },
 	note = { "0011111", "0010001", "0010001", "0010001", "1110111", "1110111", "0000000" },
+	chevronDown = { "0000000", "0000000", "1000001", "0100010", "0010100", "0001000", "0000000" },
+	chevronUp = { "0000000", "0001000", "0010100", "0100010", "1000001", "0000000", "0000000" },
 }
 
 local DotIcon = {}
@@ -4617,67 +4619,158 @@ local function urlEncode(text)
 	end))
 end
 
-local function lrclib(url)
-	local ok, body = pcall(function()
-		return game:HttpGet(url)
-	end)
-	if not ok or type(body) ~= "string" or body == "" then
-		return nil
+-- The executor's HTTP request function (lets us send headers; also used for Spotify).
+local function httpRequest(opts)
+	local req = fn(request) or fn(http_request)
+		or (type(syn) == "table" and fn(syn.request))
+		or (type(http) == "table" and fn(http.request))
+		or (type(fluxus) == "table" and fn(fluxus.request))
+	if not req then
+		return nil, "Your executor has no request function"
+	end
+	local ok, res = pcall(req, opts)
+	if not ok or type(res) ~= "table" then
+		return nil, tostring(res)
+	end
+	return res
+end
+
+-- GET + JSON from lrclib.net. Returns data or nil, reason.
+local function lrclib(path)
+	local url = "https://lrclib.net" .. path
+	local body
+	local res = httpRequest({ Url = url, Method = "GET", Headers = { ["User-Agent"] = "Dotframe/1.0 (Roblox UI library)" } })
+	if res and tonumber(res.StatusCode) and res.StatusCode ~= 0 then
+		if res.StatusCode == 404 then
+			return nil, "No lyrics found"
+		elseif res.StatusCode ~= 200 then
+			return nil, "lrclib.net answered " .. tostring(res.StatusCode)
+		end
+		body = res.Body
+	else
+		local ok, result = pcall(function()
+			return game:HttpGet(url)
+		end)
+		if not ok then
+			return nil, "Couldn't reach lrclib.net (" .. tostring(result) .. ")"
+		end
+		body = result
+	end
+	if type(body) ~= "string" or body == "" then
+		return nil, "Empty answer from lrclib.net"
 	end
 	local okJson, data = pcall(function()
 		return HttpService:JSONDecode(body)
 	end)
-	return okJson and data or nil
+	if not okJson then
+		return nil, "lrclib.net sent something unreadable"
+	end
+	return data
 end
 
--- Synced lyrics from lrclib.net (free, no key). Needs the executor's HttpGet.
-local function fetchLyrics(track, duration)
-	local name = track.Name or track.Title
-	if not name or name == "" then
-		return nil
+local function asList(data)
+	if type(data) ~= "table" then
+		return {}
 	end
-	local artist = track.Artist or ""
-	local url = "https://lrclib.net/api/get?track_name=" .. urlEncode(name) .. "&artist_name=" .. urlEncode(artist)
-	if duration and duration > 0 then
-		url = url .. "&duration=" .. math.floor(duration + 0.5)
+	if data[1] == nil and (data.syncedLyrics or data.plainLyrics) then
+		return { data }
 	end
-	local data = lrclib(url)
-	if type(data) == "table" and (data.syncedLyrics or data.plainLyrics) then
-		return data.syncedLyrics or data.plainLyrics
+	return data
+end
+
+-- Picks the result that fits best: synced, right length, same title.
+-- Loose song-name match so a broad search can't attach some other song's lyrics.
+local function plainWords(text)
+	text = string.lower(tostring(text or ""))
+	text = string.gsub(text, "%b()", " ")
+	text = string.gsub(text, "%b[]", " ")
+	local words = {}
+	for w in string.gmatch(text, "[%w']+") do
+		table.insert(words, w)
 	end
-	local list = lrclib("https://lrclib.net/api/search?q=" .. urlEncode(name .. " " .. artist))
-	if type(list) == "table" then
-		for _, item in ipairs(list) do
-			if type(item) == "table" and item.syncedLyrics then
-				return item.syncedLyrics
+	return words
+end
+local function sameSong(a, b)
+	local wa, wb = plainWords(a), plainWords(b)
+	if #wa == 0 or #wb == 0 then
+		return true -- names in other scripts: trust the search
+	end
+	local set, hits = {}, 0
+	for _, w in ipairs(wb) do
+		set[w] = true
+	end
+	for _, w in ipairs(wa) do
+		if set[w] then
+			hits = hits + 1
+		end
+	end
+	return hits >= math.max(1, math.ceil(math.min(#wa, #wb) * 0.6))
+end
+
+local function bestLyrics(list, name, duration)
+	local best, bestScore = nil, -1
+	local lname = string.lower(name or "")
+	for _, item in ipairs(list) do
+		if type(item) == "table" and (item.syncedLyrics or item.plainLyrics) and sameSong(name, item.trackName) then
+			local score = item.syncedLyrics and 3 or 0
+			local d = tonumber(item.duration)
+			if duration and duration > 0 and d then
+				local diff = math.abs(d - duration)
+				score = score + (diff <= 2 and 4 or (diff <= 8 and 2 or 0))
+			end
+			if string.lower(tostring(item.trackName or "")) == lname then
+				score = score + 2
+			end
+			if score > bestScore then
+				best, bestScore = item, score
 			end
 		end
-		local first = list[1]
-		if type(first) == "table" and first.plainLyrics then
-			return first.plainLyrics
-		end
 	end
-	return nil
+	return best
 end
 
--- Dotframe:SearchLyrics("song artist") -> { { Name, Artist, Duration, Lyrics, Synced }, ... }
-local function searchLyrics(query)
-	local list = lrclib("https://lrclib.net/api/search?q=" .. urlEncode(query or ""))
-	local out = {}
-	if type(list) ~= "table" then
-		return out
+-- Synced lyrics from lrclib.net (free, no key). Returns text or nil, reason.
+local function fetchLyrics(track, duration)
+	local name = trim(track.Name or track.Title)
+	if name == "" then
+		return nil, "No song name"
 	end
-	for _, item in ipairs(list) do
+	local artist = trim(track.Artist)
+	local list, err = lrclib("/api/search?track_name=" .. urlEncode(name) .. (artist ~= "" and ("&artist_name=" .. urlEncode(artist)) or ""))
+	list = asList(list)
+	if #list == 0 and artist ~= "" then
+		list, err = lrclib("/api/search?q=" .. urlEncode(name .. " " .. artist))
+		list = asList(list)
+	end
+	if #list == 0 then
+		list, err = lrclib("/api/search?q=" .. urlEncode(name))
+		list = asList(list)
+	end
+	local item = bestLyrics(list, name, duration)
+	if item then
+		return item.syncedLyrics or item.plainLyrics
+	end
+	return nil, err or "No lyrics found"
+end
+
+-- Dotframe:SearchLyrics("song artist") -> results, or {} and a reason.
+local function searchLyrics(query)
+	local data, err = lrclib("/api/search?q=" .. urlEncode(query or ""))
+	local out = {}
+	for _, item in ipairs(asList(data)) do
 		if type(item) == "table" and (item.syncedLyrics or item.plainLyrics) then
 			table.insert(out, {
 				Name = tostring(item.trackName or "?"), Artist = tostring(item.artistName or ""),
 				Duration = tonumber(item.duration) or 0, Lyrics = item.syncedLyrics or item.plainLyrics,
 				Synced = item.syncedLyrics ~= nil,
 			})
-			if #out >= 12 then
+			if #out >= 15 then
 				break
 			end
 		end
+	end
+	if #out == 0 then
+		return out, err or "No lyrics found"
 	end
 	return out
 end
@@ -4748,22 +4841,50 @@ function LyricsView.new(parent, opts)
 	opts = opts or {}
 	local self = setmetatable({ slots = {}, pool = {}, lines = {}, alpha = 0, want = false, playing = false, maid = Maid.new() }, LyricsView)
 	self.Color = opts.Color or Color3.new(1, 1, 1)
-	self.gui = create("ScreenGui", {
-		Name = "DotframeLyrics", ResetOnSpawn = false, DisplayOrder = 65, IgnoreGuiInset = true,
-		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Enabled = false, Parent = parent,
-	})
-	local where = opts.Position or "Bottom"
-	local ay, sy, oy = 1, 1, -28
-	if where == "Center" then
-		ay, sy, oy = 0.5, 0.5, 0
-	elseif where == "Top" then
-		ay, sy, oy = 0, 0, 56
+	if opts.World then
+		-- 3D lyrics: a see-through panel in the world that floats in front of the
+		-- camera. It has no collisions and can't be touched or hit by raycasts.
+		self.world = true
+		self.distance = opts.Distance or 10
+		self.height = opts.Height or -1.5
+		self.part = create("Part", {
+			Name = "DotframeLyrics3D", Anchored = true, CanCollide = false, CanTouch = false,
+			CastShadow = false, Transparency = 1, Size = Vector3.new(14, 4, 0.05),
+		})
+		pcall(function()
+			self.part.CanQuery = false -- only allowed once CanCollide is off
+		end)
+		self.gui = create("SurfaceGui", {
+			Name = "DotframeLyrics", Face = Enum.NormalId.Back, SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud,
+			PixelsPerStud = 64, LightInfluence = opts.Lit and 1 or 0, Brightness = 1.5, AlwaysOnTop = false,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, ResetOnSpawn = false, Enabled = false,
+			Adornee = self.part, Parent = parent,
+		})
+		self.holder = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, -40, 0, 196),
+			BackgroundTransparency = 1, Parent = self.gui,
+		})
+		self.maid:Give(RunService.RenderStepped:Connect(function(dt)
+			self:_follow(dt)
+		end))
+	else
+		self.gui = create("ScreenGui", {
+			Name = "DotframeLyrics", ResetOnSpawn = false, DisplayOrder = 65, IgnoreGuiInset = true,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Enabled = false, Parent = parent,
+		})
+		local where = opts.Position or "Bottom"
+		local ay, sy, oy = 1, 1, -28
+		if where == "Center" then
+			ay, sy, oy = 0.5, 0.5, 0
+		elseif where == "Top" then
+			ay, sy, oy = 0, 0, 56
+		end
+		self.holder = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, ay), Position = UDim2.new(0.5, 0, sy, oy), Size = UDim2.new(0.92, 0, 0, 196),
+			BackgroundTransparency = 1, Parent = self.gui,
+		})
+		create("UISizeConstraint", { MaxSize = Vector2.new(860, 196), Parent = self.holder })
 	end
-	self.holder = create("Frame", {
-		AnchorPoint = Vector2.new(0.5, ay), Position = UDim2.new(0.5, 0, sy, oy), Size = UDim2.new(0.92, 0, 0, 196),
-		BackgroundTransparency = 1, Parent = self.gui,
-	})
-	create("UISizeConstraint", { MaxSize = Vector2.new(860, 196), Parent = self.holder })
 
 	-- Now playing chip.
 	local chip = create("Frame", {
@@ -4799,6 +4920,45 @@ function LyricsView.new(parent, opts)
 		Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0, 162), BackgroundTransparency = 1, Parent = self.holder,
 	})
 	return self
+end
+
+-- 3D mode: glide to a spot in front of the camera (or stay put when pinned).
+function LyricsView:_target()
+	local cam = workspace.CurrentCamera
+	local cf = cam and cam.CFrame
+	if not cf then
+		return nil
+	end
+	return cf * CFrame.new(0, self.height, -self.distance)
+end
+
+function LyricsView:_follow(dt)
+	local part = self.part
+	if not part or not self.gui.Enabled or self.pinned then
+		return
+	end
+	local goal = self:_target()
+	if not goal then
+		return
+	end
+	if self._snap then
+		self._snap = false
+		part.CFrame = goal
+	else
+		part.CFrame = part.CFrame:Lerp(goal, 1 - math.exp(-(dt or 0.016) * 7))
+	end
+end
+
+function LyricsView:SetPinned(on)
+	self.pinned = on and true or false
+	if not self.pinned then
+		self._snap = false
+	end
+end
+
+function LyricsView:SetPlacement(distance, height)
+	self.distance = distance or self.distance
+	self.height = height or self.height
 end
 
 function LyricsView:_alphaFor(slot)
@@ -4981,6 +5141,10 @@ function LyricsView:_fade()
 	end
 	self.alpha = target
 	if target > 0 then
+		if self.part and not self.part.Parent then
+			self._snap = not self.pinned
+			self.part.Parent = workspace
+		end
 		self.gui.Enabled = true
 	end
 	for k = -1, 1 do
@@ -5000,6 +5164,9 @@ function LyricsView:_fade()
 		task.delay(0.45, function()
 			if self._hideToken == token and self.alpha == 0 then
 				self.gui.Enabled = false
+				if self.part then
+					self.part.Parent = nil
+				end
 			end
 		end)
 	end
@@ -5065,7 +5232,151 @@ function LyricsView:Update(time, length, level)
 end
 
 function LyricsView:Destroy()
+	self.maid:Clean()
 	self.gui:Destroy()
+	if self.part then
+		self.part:Destroy()
+	end
+end
+
+-- Sends lyrics to the on-screen view, the 3D view, or both, and keeps them in
+-- step when you switch.
+local LyricsGroup = {}
+LyricsGroup.__index = function(self, k)
+	local m = LyricsGroup[k]
+	if m ~= nil then
+		return m
+	end
+	local primary = rawget(self, "views")[1]
+	return primary and primary[k]
+end
+
+function LyricsGroup.new(parent, opts)
+	local self = setmetatable({ parent = parent, opts = opts or {}, views = {}, state = { visible = false, playing = false } }, LyricsGroup)
+	self.screen = LyricsView.new(parent, opts)
+	self.mode = "Screen"
+	self:SetMode(self.opts.Mode or "Screen")
+	return self
+end
+
+function LyricsGroup:_world()
+	if not self.world3d then
+		local o = {}
+		for k, v in pairs(self.opts) do
+			o[k] = v
+		end
+		o.World = true
+		self.world3d = LyricsView.new(self.parent, o)
+		if self.pinned then
+			self.world3d:SetPinned(true)
+		end
+	end
+	return self.world3d
+end
+
+function LyricsGroup:_replay(v)
+	local st = self.state
+	if st.track then
+		v:SetTrack(st.track[1], st.track[2])
+	end
+	if st.lyrics then
+		v:SetLyrics(st.lyrics)
+	elseif st.status then
+		v:SetStatus(st.status)
+	end
+	v.playing = st.playing
+	v:SetVisible(st.visible)
+	if st.time then
+		v:Update(st.time, st.length, 0)
+	end
+end
+
+function LyricsGroup:SetMode(mode)
+	mode = (mode == "World" or mode == "3D") and "World" or mode == "Both" and "Both" or "Screen"
+	local want = {}
+	if mode ~= "World" then
+		table.insert(want, self.screen)
+	end
+	if mode ~= "Screen" then
+		table.insert(want, self:_world())
+	end
+	for _, v in ipairs(self.views) do
+		if not table.find(want, v) then
+			v:SetVisible(false)
+		end
+	end
+	local old = self.views
+	self.views = want
+	self.mode = mode
+	for _, v in ipairs(want) do
+		if not table.find(old, v) then
+			self:_replay(v)
+		end
+	end
+end
+
+function LyricsGroup:SetPinned(on)
+	self.pinned = on and true or false
+	if self.world3d then
+		self.world3d:SetPinned(self.pinned)
+	end
+end
+
+function LyricsGroup:SetPlacement(distance, height)
+	self.opts.Distance = distance or self.opts.Distance
+	self.opts.Height = height or self.opts.Height
+	if self.world3d then
+		self.world3d:SetPlacement(distance, height)
+	end
+end
+
+function LyricsGroup:SetLyrics(text)
+	self.state.lyrics, self.state.status = text, nil
+	for _, v in ipairs(self.views) do
+		v:SetLyrics(text)
+	end
+end
+
+function LyricsGroup:SetStatus(text)
+	self.state.lyrics, self.state.status = nil, text
+	for _, v in ipairs(self.views) do
+		v:SetStatus(text)
+	end
+end
+
+function LyricsGroup:SetTrack(name, artist)
+	self.state.track = { name, artist }
+	for _, v in ipairs(self.views) do
+		v:SetTrack(name, artist)
+	end
+end
+
+function LyricsGroup:SetVisible(on)
+	self.state.visible = on and true or false
+	for _, v in ipairs(self.views) do
+		v:SetVisible(on)
+	end
+end
+
+function LyricsGroup:SetPlaying(on)
+	self.state.playing = on and true or false
+	for _, v in ipairs(self.views) do
+		v:SetPlaying(on)
+	end
+end
+
+function LyricsGroup:Update(time, length, level)
+	self.state.time, self.state.length = time, length
+	for _, v in ipairs(self.views) do
+		v:Update(time, length, level)
+	end
+end
+
+function LyricsGroup:Destroy()
+	self.screen:Destroy()
+	if self.world3d then
+		self.world3d:Destroy()
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -5091,22 +5402,6 @@ local function base64(data)
 	return table.concat(out)
 end
 Dotframe._base64 = base64
-
--- The executor's HTTP request function (needed for headers and POST).
-local function httpRequest(opts)
-	local req = fn(request) or fn(http_request)
-		or (type(syn) == "table" and fn(syn.request))
-		or (type(http) == "table" and fn(http.request))
-		or (type(fluxus) == "table" and fn(fluxus.request))
-	if not req then
-		return nil, "Your executor has no request function"
-	end
-	local ok, res = pcall(req, opts)
-	if not ok or type(res) ~= "table" then
-		return nil, tostring(res)
-	end
-	return res
-end
 
 local SPOTIFY_FILE = "Dotframe/Spotify.json"
 local SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
@@ -5310,6 +5605,7 @@ if (-not (Test-Path -LiteralPath $Folder)) { New-Item -ItemType Directory -Path 
 $outFile = Join-Path $Folder "nowplaying.json"
 $tmpFile = Join-Path $Folder "nowplaying.tmp"
 $cmdFile = Join-Path $Folder "command.txt"
+$followFile = Join-Path $Folder "follow.txt"
 $utf8 = New-Object System.Text.UTF8Encoding $false
 
 if ((Split-Path $Folder -Leaf) -ne "NowPlaying") {
@@ -5350,11 +5646,25 @@ if (-not $manager) {
     exit 1
 }
 
-# Prefer whatever is playing; otherwise the session Windows shows as current.
-function Get-Session {
+# Which app to follow: follow.txt (written by Dotframe) holds part of its name, or "auto".
+function Get-Follow {
+    try {
+        if (Test-Path -LiteralPath $followFile) { return ([System.IO.File]::ReadAllText($followFile)).Trim().ToLower() }
+    } catch { }
+    return "auto"
+}
+
+# The followed app if set; otherwise whatever is playing (the current one first).
+function Get-Session([string]$follow) {
+    $sessions = @($manager.GetSessions())
+    if ($follow -and $follow -ne "auto") {
+        foreach ($s in $sessions) {
+            if ("$($s.SourceAppUserModelId)".ToLower().Contains($follow)) { return $s }
+        }
+    }
     $current = $manager.GetCurrentSession()
     if ($current -and "$($current.GetPlaybackInfo().PlaybackStatus)" -eq "Playing") { return $current }
-    foreach ($s in @($manager.GetSessions())) {
+    foreach ($s in $sessions) {
         if ("$($s.GetPlaybackInfo().PlaybackStatus)" -eq "Playing") { return $s }
     }
     return $current
@@ -5415,6 +5725,8 @@ Write-Host ""
 Write-Host "  Dotframe Now Playing is running." -ForegroundColor Green
 Write-Host "  Writing to: $outFile"
 Write-Host "  In Roblox: Music tab > Play from > This PC. Keep this window open."
+Write-Host "  Spotify not showing up? In Spotify: Settings > Display > turn on"
+Write-Host "  'Show desktop overlay when using media keys' (that's how Spotify talks to Windows)."
 Write-Host ""
 
 $seq = 0
@@ -5422,16 +5734,30 @@ $lastTrack = $null
 $cover = ""
 $coverCount = 0
 $lastShown = ""
+$lastApps = ""
 
 while ($true) {
     $data = [ordered]@{
         v = 1; seq = 0; written = 0; app = ""; title = ""; artist = ""; album = ""
         status = "None"; position = 0.0; duration = 0.0; cover = ""; track = ""
-        shuffle = $false; repeat = "none"; canSeek = $false
+        shuffle = $false; repeat = "none"; canSeek = $false; follow = "auto"; sessions = @()
     }
     $session = $null
     try {
-        $session = Get-Session
+        $follow = Get-Follow
+        $data.follow = $follow
+        # Every app Windows knows is playing or paused, so Dotframe can offer a choice.
+        $apps = @()
+        foreach ($s in @($manager.GetSessions())) {
+            $apps += , ([ordered]@{ app = "$($s.SourceAppUserModelId)"; status = "$($s.GetPlaybackInfo().PlaybackStatus)" })
+        }
+        $data.sessions = $apps
+        $appText = ($apps | ForEach-Object { $_.app }) -join ", "
+        if ($appText -ne $lastApps) {
+            $lastApps = $appText
+            if ($appText) { Write-Host ("  Apps with media: " + $appText) } else { Write-Host "  No app is playing media right now." }
+        }
+        $session = Get-Session $follow
         if ($session) {
             $props = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
             $timeline = $session.GetTimelineProperties()
@@ -5480,7 +5806,7 @@ while ($true) {
     $data.seq = $seq
     $data.written = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     try {
-        [System.IO.File]::WriteAllText($tmpFile, ($data | ConvertTo-Json -Compress), $utf8)
+        [System.IO.File]::WriteAllText($tmpFile, ($data | ConvertTo-Json -Compress -Depth 4), $utf8)
         Move-Item -LiteralPath $tmpFile -Destination $outFile -Force
     } catch { }
 
@@ -5635,10 +5961,19 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 	ui.vol = control(s.CurrentValue > 0 and "volume" or "mute", -60, 30, true)
 	ui.lyrics = control("lyrics", -94, 30, true)
 	-- Compact widget: a play button next to the title while folded.
+	-- plus an arrow that folds and unfolds it.
 	if compact then
-		ui.mini = control("play", -2, 32, true, true, info)
+		ui.mini = control("play", 0, 30, true, true, info)
 		ui.mini.Button.AnchorPoint = Vector2.new(1, 0)
-		ui.mini.Button.Position = UDim2.new(1, 0, 0, L.title + 2)
+		ui.mini.Button.Position = UDim2.new(1, -32, 0, L.title + 1)
+		ui.fold = control("chevronDown", 0, 28, true, false, info)
+		ui.fold.Button.AnchorPoint = Vector2.new(1, 0)
+		ui.fold.Button.Position = UDim2.new(1, 0, 0, L.title + 2)
+		maid:Give(ui.fold.Button.Activated:Connect(function()
+			act.cover(ui)
+		end))
+		title.Size = UDim2.new(1, -70, 0, 22)
+		artist.Size = UDim2.new(1, -70, 0, 16)
 	end
 
 	local viz = create("Frame", {
@@ -5706,19 +6041,23 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 	end
 
 	-- Narrow views drop the extra buttons.
+	-- Left: shuffle prev play next repeat (0..170). Right: lyrics, volume, volume bar.
 	function ui:Fit()
 		local w = info.AbsoluteSize.X
 		if w <= 0 then
 			return
 		end
-		local wide, mid = w >= 300, w >= 205
+		local W = w + 6
+		local wide = W >= 302 -- everything
+		local mid = W >= 242 -- volume button, no bar
+		local narrow = W >= 208 -- shuffle and repeat, lyrics only on the right
 		volBar.Visible = wide
 		ui.vol.Button.Visible = mid
 		ui.vol.Button.Position = UDim2.new(1, wide and -60 or 0, 0.5, 0)
 		ui.lyrics.Button.Position = UDim2.new(1, wide and -94 or (mid and -34 or 0), 0.5, 0)
-		ui.shuffle.Button.Visible = mid
-		ui.loop.Button.Visible = mid
-		local shift = mid and 0 or -34
+		ui.shuffle.Button.Visible = narrow
+		ui.loop.Button.Visible = narrow
+		local shift = narrow and 0 or -34
 		ui.prev.Button.Position = UDim2.new(0, 34 + shift, 0.5, 0)
 		ui.play.Button.Position = UDim2.new(0, 68 + shift, 0.5, 0)
 		ui.next.Button.Position = UDim2.new(0, 106 + shift, 0.5, 0)
@@ -5901,6 +6240,26 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 		if ui.mini then
 			ui.mini.Button.Visible = not ui.Expanded
 		end
+		if ui.fold then
+			ui.fold.Icon:Set(ui.Expanded and "chevronUp" or "chevronDown")
+		end
+		-- Folded: hide the controls and dots so no sliver peeks out at the bottom.
+		ui._foldToken = (ui._foldToken or 0) + 1
+		local token = ui._foldToken
+		if ui.Expanded then
+			controls.Visible = true
+			viz.Visible = true
+		elseif animated then
+			task.delay(0.4, function()
+				if ui._foldToken == token and not ui.Expanded then
+					controls.Visible = false
+					viz.Visible = false
+				end
+			end)
+		else
+			controls.Visible = false
+			viz.Visible = false
+		end
 		local fade = ui.Expanded and 0 or 1
 		Anim.to(tEnd, { TextTransparency = fade }, animated and 0.3 or 0)
 		Anim.to(tNow, { TextTransparency = fade }, animated and 0.3 or 0)
@@ -5936,10 +6295,13 @@ function Tab:CreateMusicPlayer(s)
 
 	local sound = create("Sound", { Name = "DotframeMusic", Volume = s.CurrentValue, Looped = s.Loop == "One", Parent = SoundService })
 	maid:Give(sound)
-	local view = LyricsView.new(win._gui and win._gui.Parent or LocalPlayer:FindFirstChildOfClass("PlayerGui"), {
-		Position = s.LyricsPosition, Color = s.LyricsColor,
+	local view = LyricsGroup.new(win._gui and win._gui.Parent or LocalPlayer:FindFirstChildOfClass("PlayerGui"), {
+		Position = s.LyricsPosition, Color = s.LyricsColor, Mode = s.LyricsMode,
+		Distance = tonumber(s.LyricsDistance), Height = tonumber(s.LyricsHeight), Lit = s.LyricsLit,
 	})
-	maid:Give(view.gui)
+	maid:Give(function()
+		view:Destroy()
+	end)
 
 	local uis = {}
 	local cur = { Title = #s.Tracks > 0 and "Press play" or "No songs", Artist = s.Name, Counter = "", Image = nil, Eyebrow = "NOT PLAYING" }
@@ -6109,25 +6471,51 @@ function Tab:CreateMusicPlayer(s)
 
 	-- Lyrics for whatever is playing now.
 	local lyricToken = 0
+	local overrides = {} -- lyrics you picked by hand, per song
+	local nowMeta, nowDuration, nowLyr = nil, nil, nil
+	local function songKey(meta)
+		return string.lower(tostring(meta.Name or "")) .. "|" .. string.lower(tostring(meta.Artist or ""))
+	end
+	local function clearStatusLater(token)
+		task.delay(4, function()
+			if token == lyricToken and alive and view.state.status then
+				view:SetStatus(nil)
+			end
+		end)
+	end
 	local function useLyrics(lyr, meta, duration)
 		lyricToken = lyricToken + 1
 		local token = lyricToken
+		nowMeta, nowDuration, nowLyr = meta, duration, lyr
 		view:SetTrack(meta.Name, meta.Artist)
-		if lyr == true or lyr == "auto" then
+		local picked = overrides[songKey(meta)]
+		if picked then
+			view:SetLyrics(picked)
+		elseif lyr == true or lyr == "auto" then
 			if meta._fetched then
 				view:SetLyrics(meta._fetched)
 			else
-				view:SetStatus("Loading lyrics")
+				view:SetStatus("Finding lyrics…")
 				task.spawn(function()
-					local text = fetchLyrics(meta, duration)
+					local okFetch, text, why = pcall(fetchLyrics, meta, duration)
 					if token ~= lyricToken or not alive then
 						return
 					end
-					meta._fetched = text
-					if text then
+					if okFetch and text then
+						meta._fetched = text
 						view:SetLyrics(text)
 					else
-						view:SetStatus(nil)
+						local reason = okFetch and why or "Lyrics search failed"
+						view:SetStatus(tostring(reason or "No lyrics found"))
+						clearStatusLater(token)
+						if s.LyricsNotify ~= false then
+							Dotframe:Notify({
+								Title = "Lyrics",
+								Content = tostring(reason or "No lyrics found") .. " for " .. tostring(meta.Name or "this song")
+									.. ". Open Find lyrics in the Music tab to pick them yourself.",
+								Duration = 5,
+							})
+						end
 					end
 				end)
 			end
@@ -6138,7 +6526,13 @@ function Tab:CreateMusicPlayer(s)
 		end
 		view:SetVisible(s.ShowLyrics)
 	end
-
+	-- What's playing right now, from any source: { Name, Artist, Duration, Source }.
+	function s:GetNowPlaying()
+		if not nowMeta then
+			return nil
+		end
+		return { Name = nowMeta.Name, Artist = nowMeta.Artist, Duration = nowDuration, Source = s.Source }
+	end
 	-- Songs (Roblox audio ids / local files).
 	local function load(i)
 		local n = #s.Tracks
@@ -6327,6 +6721,14 @@ function Tab:CreateMusicPlayer(s)
 	local function pcPollOnce()
 		local data = pcRead()
 		local now = os.clock()
+		if data then
+			local list = data.sessions
+			if type(list) == "table" and list.app then
+				list = { list } -- PowerShell writes one app as an object, not a list
+			end
+			pc.sessions = type(list) == "table" and list or {}
+			pc.follow = data.follow
+		end
 		if data and data.seq ~= pc.seq then
 			pc.seq, pc.seqAt = data.seq, now
 		end
@@ -6495,6 +6897,75 @@ function Tab:CreateMusicPlayer(s)
 		view:SetLyrics(text)
 		view:SetVisible(s.ShowLyrics)
 		setPlaying(true)
+	end
+	-- Use these lyrics for the song that's playing now (they stay synced to it and
+	-- are remembered for that song). With nothing playing, they run on a timer.
+	-- This PC: the apps Windows has media sessions for, and which one to follow.
+	function s:GetPcApps()
+		local data = pcRead()
+		if data then
+			local list = data.sessions
+			if type(list) == "table" and list.app then
+				list = { list }
+			end
+			pc.sessions = type(list) == "table" and list or {}
+		end
+		local out = {}
+		for _, item in ipairs(pc.sessions or {}) do
+			if type(item) == "table" and type(item.app) == "string" and item.app ~= "" and not table.find(out, item.app) then
+				table.insert(out, item.app)
+			end
+		end
+		return out
+	end
+	-- app: part of an app's id ("spotify", "chrome", "firefox"...), or nil/"auto"
+	-- to follow whatever is playing.
+	function s:SetPcFollow(app)
+		app = string.lower(trim(tostring(app or "auto")))
+		if app == "" then
+			app = "auto"
+		end
+		s.PcFollow = app
+		ensureFolder(PC_DIR)
+		if not pcall(FS.write, PC_DIR .. "/follow.txt", app) then
+			return false
+		end
+		pc.track = nil -- pick up the new app's song on the next read
+		return true
+	end
+	function s:UseLyrics(text, meta)
+		if type(text) ~= "string" or text == "" then
+			return false
+		end
+		if nowMeta and s.Source ~= "Lyrics" and (s.Playing or s.Source ~= "Songs" or s.Index > 0) then
+			lyricToken = lyricToken + 1
+			overrides[songKey(nowMeta)] = text
+			view:SetLyrics(text)
+			view:SetVisible(s.ShowLyrics)
+			return true
+		end
+		s:ShowLyrics(text, meta)
+		return true
+	end
+	function s:ForgetLyrics()
+		if nowMeta then
+			overrides[songKey(nowMeta)] = nil
+			nowMeta._fetched = nil
+			useLyrics(nowLyr or "auto", nowMeta, nowDuration)
+		end
+	end
+	-- "Screen", "World" (3D, floats in front of your camera) or "Both".
+	function s:SetLyricsMode(mode)
+		view:SetMode(mode)
+		s.LyricsMode = view.mode
+	end
+	function s:PinLyrics(on)
+		view:SetPinned(on ~= false)
+	end
+	function s:SetLyricsDistance(distance, height)
+		s.LyricsDistance = tonumber(distance) or s.LyricsDistance
+		s.LyricsHeight = tonumber(height) or s.LyricsHeight
+		view:SetPlacement(tonumber(distance), tonumber(height))
 	end
 	function s:NudgeLyrics(seconds)
 		offset = offset + (tonumber(seconds) or 0)
@@ -7725,7 +8196,7 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 			player:HideWidget()
 		end
 	end })
-	top[2]:CreateToggle({ Name = "Lyrics on screen", CurrentValue = player.ShowLyrics, Flag = "Dotframe_MusicLyrics", Callback = function(on)
+	top[2]:CreateToggle({ Name = "Show lyrics", CurrentValue = player.ShowLyrics, Flag = "Dotframe_MusicLyrics", Callback = function(on)
 		player:SetLyricsVisible(on)
 	end })
 	local SOURCES = { Songs = "Songs", Spotify = "Spotify", ["This PC"] = "PC", ["Lyrics only"] = "Lyrics" }
@@ -7737,6 +8208,24 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 				source:Set({ "Songs" })
 			end)
 		end
+	end })
+
+	-- Where the lyrics show: on screen, in the world (3D), or both.
+	tab:CreateSection("Lyrics")
+	local MODES = { ["On screen"] = "Screen", ["In the world (3D)"] = "World", ["Both"] = "Both" }
+	local startMode = settings.LyricsMode == "World" and "In the world (3D)" or (settings.LyricsMode == "Both" and "Both" or "On screen")
+	tab:CreateDropdown({ Name = "Lyrics show", Options = { "On screen", "In the world (3D)", "Both" }, CurrentOption = { startMode }, Flag = "Dotframe_MusicLyricsMode", Callback = function(opts)
+		player:SetLyricsMode(MODES[opts[1]] or "Screen")
+	end })
+	local world = tab:CreateExpander({ Name = "3D lyrics", Description = "Float in front of your camera, no collisions", Icon = "camera" })
+	world:CreateToggle({ Name = "Pin them here", CurrentValue = false, Flag = "Dotframe_MusicLyricsPin", Callback = function(on)
+		player:PinLyrics(on)
+	end })
+	world:CreateSlider({ Name = "Distance", Range = { 4, 30 }, Increment = 1, Suffix = " studs", CurrentValue = tonumber(settings.LyricsDistance) or 10, Flag = "Dotframe_MusicLyricsDistance", Callback = function(v)
+		player:SetLyricsDistance(v, nil)
+	end })
+	world:CreateSlider({ Name = "Height", Range = { -6, 6 }, Increment = 0.5, Suffix = " studs", CurrentValue = tonumber(settings.LyricsHeight) or -1.5, Flag = "Dotframe_MusicLyricsHeight", Callback = function(v)
+		player:SetLyricsDistance(nil, v)
 	end })
 	local timing = tab:CreateExpander({ Name = "Lyrics timing", Description = "If the lyrics run early or late", Icon = "clock" })
 	local offsetLabel = timing:CreateLabel("Offset: 0.0 s")
@@ -7781,6 +8270,58 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 	end })
 	pcCols[2]:CreateButton({ Name = "Use This PC", Callback = function()
 		source:Set({ "This PC" })
+	end })
+	pcSetup:CreateParagraph({
+		Title = "Spotify not showing up?",
+		Content = "In the Spotify desktop app open Settings > Display and turn on \"Show desktop overlay when using media keys\". Without it Spotify doesn't tell Windows what's playing. Then pick Spotify under Follow app.",
+	})
+	local KNOWN = {
+		{ "spotify", "Spotify" }, { "msedge", "Edge" }, { "chrome", "Chrome" }, { "firefox", "Firefox" },
+		{ "opera", "Opera" }, { "brave", "Brave" }, { "soundcloud", "SoundCloud" }, { "zunemusic", "Media Player" },
+		{ "applemusic", "Apple Music" }, { "itunes", "iTunes" }, { "vlc", "VLC" }, { "discord", "Discord" },
+		{ "tidal", "TIDAL" }, { "deezer", "Deezer" }, { "amazon", "Amazon Music" }, { "youtube", "YouTube Music" },
+	}
+	local followKeys = { ["Auto (whatever plays)"] = "auto" }
+	local function appLabel(id)
+		local low = string.lower(id)
+		for _, k in ipairs(KNOWN) do
+			if string.find(low, k[1], 1, true) then
+				return k[2], k[1]
+			end
+		end
+		local short = string.gsub(string.gsub(id, "!.*$", ""), "%.exe$", "")
+		short = string.match(short, "([^%.\\]+)$") or short
+		return short, string.lower(short)
+	end
+	local follow
+	follow = pcSetup:CreateDropdown({ Name = "Follow app", Options = { "Auto (whatever plays)" }, CurrentOption = { "Auto (whatever plays)" }, MultipleOptions = false, Flag = "Dotframe_MusicFollow", Callback = function(opts)
+		local o = opts[1] or ""
+		local key = followKeys[o] or (o ~= "" and select(2, appLabel(o))) or "auto"
+		player:SetPcFollow(key)
+	end })
+	pcSetup:CreateButton({ Name = "Find apps playing music", Callback = function()
+		local apps = player:GetPcApps()
+		local names = { "Auto (whatever plays)" }
+		for _, id in ipairs(apps) do
+			local labelText, key = appLabel(id)
+			if not followKeys[labelText] then
+				followKeys[labelText] = key
+			end
+			if not table.find(names, labelText) then
+				table.insert(names, labelText)
+			end
+		end
+		local keep = follow.CurrentOption[1]
+		follow:Refresh(names)
+		if keep and not table.find(names, keep) then
+			table.insert(names, keep)
+			follow:Refresh(names)
+		end
+		if #apps == 0 then
+			Dotframe:Notify({ Title = "This PC", Content = "No apps found. Is Start-NowPlaying.bat running and is music playing?", Duration = 5 })
+		else
+			follow:Open()
+		end
 	end })
 
 	-- Spotify
@@ -7851,48 +8392,86 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 	end })
 	player.SourceChanged:Connect(showStatus)
 
-	-- Lyrics search (any app: SoundCloud, YouTube, Apple Music...)
+	-- Lyrics search: fixes wrong or missing lyrics for whatever is playing.
 	tab:CreateSection("Find lyrics")
-	tab:CreateParagraph({ Title = "For any app", Content = "Search a song, pick it, then press Start when the song starts. Use Lyrics timing above if they drift." })
-	local query, results, picked = "", {}, nil
-	local resultList
-	local searchCols = { tab:CreateColumns({ 2, 1 }) }
-	searchCols[1]:CreateInput({ Name = "Song and artist", PlaceholderText = "e.g. song name artist", RemoveTextAfterFocusLost = false, Callback = function(t)
-		query = t
-	end })
-	searchCols[2]:CreateButton({ Name = "Search", Callback = function()
+	tab:CreateParagraph({
+		Title = "Wrong or missing lyrics?",
+		Content = "Lyrics are found by themselves for Songs, This PC and Spotify. If they're wrong or missing, press Search playing song (or type the name), then tap a result: it's used for the song playing now and stays in sync.",
+	})
+	local query, results, rows = "", {}, {}
+	local resultList, queryBox
+	local quiet = false
+	local function runSearch()
 		if trim(query) == "" then
 			Dotframe:Notify({ Title = "Lyrics", Content = "Type a song name first.", Duration = 3 })
 			return
 		end
-		results = searchLyrics(query)
-		local names = {}
-		for _, r in ipairs(results) do
-			table.insert(names, r.Name .. " · " .. r.Artist .. " (" .. fmtTime(r.Duration) .. (r.Synced and "" or ", not timed") .. ")")
-		end
-		resultList:Refresh(names)
-		picked = results[1]
-		if #names > 0 then
-			resultList:Set({ names[1] })
-			resultList:Open()
-		else
-			Dotframe:Notify({ Title = "Lyrics", Content = "Nothing found. Try fewer words.", Duration = 3 })
-		end
-	end })
-	resultList = tab:CreateDropdown({ Name = "Results", Options = {}, CurrentOption = {}, MultipleOptions = false, Callback = function(opts)
-		for i, r in ipairs(results) do
-			if string.sub(opts[1] or "", 1, #r.Name + #r.Artist + 3) == r.Name .. " · " .. r.Artist then
-				picked = results[i]
-				break
+		Dotframe:Notify({ Title = "Lyrics", Content = "Searching for " .. trim(query) .. "…", Duration = 2 })
+		task.spawn(function()
+			local ok, found, why = pcall(searchLyrics, query)
+			if not ok then
+				found, why = {}, tostring(found)
 			end
-		end
-	end })
-	tab:CreateButton({ Name = "Start (press when the song starts)", Callback = function()
-		if not picked then
-			Dotframe:Notify({ Title = "Lyrics", Content = "Search and pick a song first.", Duration = 3 })
+			results, rows = found or {}, {}
+			for _, r in ipairs(results) do
+				table.insert(rows, r.Name .. " · " .. r.Artist .. " (" .. fmtTime(r.Duration) .. (r.Synced and "" or ", not timed") .. ")")
+			end
+			quiet = true
+			resultList:Refresh(rows)
+			quiet = false
+			if #rows > 0 then
+				resultList:Open()
+			else
+				Dotframe:Notify({ Title = "Lyrics", Content = (why and why ~= "No lyrics found" and ("Search failed: " .. tostring(why)) or "Nothing found. Try just the song name."), Duration = 5 })
+			end
+		end)
+	end
+	local searchNow = { tab:CreateColumns(2) }
+	searchNow[1]:CreateButton({ Name = "Search playing song", Callback = function()
+		local now = player:GetNowPlaying()
+		if not now or not now.Name or now.Name == "" then
+			Dotframe:Notify({ Title = "Lyrics", Content = "Nothing is playing. Type a song name below instead.", Duration = 4 })
 			return
 		end
-		player:ShowLyrics(picked.Lyrics, { Name = picked.Name, Artist = picked.Artist, Duration = picked.Duration > 0 and picked.Duration or nil })
+		local text = tostring(now.Name) .. ((now.Artist and now.Artist ~= "") and (" " .. tostring(now.Artist)) or "")
+		queryBox:Set(text)
+		runSearch()
+	end })
+	searchNow[2]:CreateButton({ Name = "Find again", Callback = function()
+		player:ForgetLyrics()
+	end })
+	local searchCols = { tab:CreateColumns({ 2, 1 }) }
+	queryBox = searchCols[1]:CreateInput({ Name = "Song and artist", PlaceholderText = "e.g. song name artist", RemoveTextAfterFocusLost = false, Callback = function(t)
+		query = t
+	end })
+	searchCols[2]:CreateButton({ Name = "Search", Callback = runSearch })
+	resultList = tab:CreateDropdown({ Name = "Results (tap one to use it)", Options = {}, CurrentOption = {}, MultipleOptions = false, Callback = function(opts)
+		if quiet then
+			return
+		end
+		local i = table.find(rows, opts[1] or "")
+		local r = i and results[i]
+		if not r then
+			return
+		end
+		local meta = { Name = r.Name, Artist = r.Artist, Duration = r.Duration > 0 and r.Duration or nil }
+		player:UseLyrics(r.Lyrics, meta)
+		if player.Source == "Lyrics" then
+			source:Set({ "Lyrics only" })
+			Dotframe:Notify({ Title = "Lyrics", Content = "Nothing was playing, so the lyrics started on a timer. Press Start again when the song starts.", Duration = 5 })
+		else
+			Dotframe:Notify({ Title = "Lyrics", Content = "Using these for " .. r.Name .. ".", Duration = 3 })
+		end
+		resultList:Close()
+	end })
+	tab:CreateButton({ Name = "Start on a timer (press when the song starts)", Callback = function()
+		local i = table.find(rows, resultList.CurrentOption[1] or "")
+		local r = (i and results[i]) or results[1]
+		if not r then
+			Dotframe:Notify({ Title = "Lyrics", Content = "Search for a song first.", Duration = 3 })
+			return
+		end
+		player:ShowLyrics(r.Lyrics, { Name = r.Name, Artist = r.Artist, Duration = r.Duration > 0 and r.Duration or nil })
 		source:Set({ "Lyrics only" })
 	end })
 
