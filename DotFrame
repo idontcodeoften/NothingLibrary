@@ -2843,7 +2843,15 @@ function Tab:CreateExpander(s)
 	end
 	group.Destroy = function()
 		s.Destroy()
-		group._inDrawer.Frame:Destroy()
+		local d = group._inDrawer
+		d.Frame:Destroy()
+		local root = self._root or self
+		for i, other in ipairs(root._drawers or {}) do
+			if other == d then
+				table.remove(root._drawers, i)
+				break
+			end
+		end
 	end
 	return group
 end
@@ -4609,30 +4617,35 @@ local function urlEncode(text)
 	end))
 end
 
+local function lrclib(url)
+	local ok, body = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if not ok or type(body) ~= "string" or body == "" then
+		return nil
+	end
+	local okJson, data = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	return okJson and data or nil
+end
+
 -- Synced lyrics from lrclib.net (free, no key). Needs the executor's HttpGet.
-local function fetchLyrics(track)
+local function fetchLyrics(track, duration)
 	local name = track.Name or track.Title
 	if not name or name == "" then
 		return nil
 	end
-	local function get(url)
-		local ok, body = pcall(function()
-			return game:HttpGet(url)
-		end)
-		if not ok or type(body) ~= "string" or body == "" then
-			return nil
-		end
-		local okJson, data = pcall(function()
-			return HttpService:JSONDecode(body)
-		end)
-		return okJson and data or nil
-	end
 	local artist = track.Artist or ""
-	local data = get("https://lrclib.net/api/get?track_name=" .. urlEncode(name) .. "&artist_name=" .. urlEncode(artist))
+	local url = "https://lrclib.net/api/get?track_name=" .. urlEncode(name) .. "&artist_name=" .. urlEncode(artist)
+	if duration and duration > 0 then
+		url = url .. "&duration=" .. math.floor(duration + 0.5)
+	end
+	local data = lrclib(url)
 	if type(data) == "table" and (data.syncedLyrics or data.plainLyrics) then
 		return data.syncedLyrics or data.plainLyrics
 	end
-	local list = get("https://lrclib.net/api/search?q=" .. urlEncode(name .. " " .. artist))
+	local list = lrclib("https://lrclib.net/api/search?q=" .. urlEncode(name .. " " .. artist))
 	if type(list) == "table" then
 		for _, item in ipairs(list) do
 			if type(item) == "table" and item.syncedLyrics then
@@ -4645,6 +4658,31 @@ local function fetchLyrics(track)
 		end
 	end
 	return nil
+end
+
+-- Dotframe:SearchLyrics("song artist") -> { { Name, Artist, Duration, Lyrics, Synced }, ... }
+local function searchLyrics(query)
+	local list = lrclib("https://lrclib.net/api/search?q=" .. urlEncode(query or ""))
+	local out = {}
+	if type(list) ~= "table" then
+		return out
+	end
+	for _, item in ipairs(list) do
+		if type(item) == "table" and (item.syncedLyrics or item.plainLyrics) then
+			table.insert(out, {
+				Name = tostring(item.trackName or "?"), Artist = tostring(item.artistName or ""),
+				Duration = tonumber(item.duration) or 0, Lyrics = item.syncedLyrics or item.plainLyrics,
+				Synced = item.syncedLyrics ~= nil,
+			})
+			if #out >= 12 then
+				break
+			end
+		end
+	end
+	return out
+end
+Dotframe.SearchLyrics = function(_, query)
+	return searchLyrics(query)
 end
 
 local warnedAudio = {}
@@ -5030,70 +5068,548 @@ function LyricsView:Destroy()
 	self.gui:Destroy()
 end
 
-function Tab:CreateMusicPlayer(s)
-	s = s or {}
-	s.Type = "MusicPlayer"
-	s.Name = s.Name or "Music"
-	s.Tracks = s.Tracks or {}
-	s.CurrentValue = math.clamp(tonumber(s.Volume) or 0.5, 0, 1)
-	s.Shuffle = s.Shuffle == true
-	s.Loop = (s.Loop == "One" or s.Loop == "Off") and s.Loop or "All"
-	s.ShowLyrics = s.ShowLyrics ~= false
-	s.Index = 0
-	s.Playing = false
-	s.TrackChanged = Signal.new()
-	local tab = self
-	local win = self._window
-	local maid = win._maid
-	local offset = tonumber(s.LyricsOffset) or 0
+--------------------------------------------------------------------------------
+-- Spotify (official Web API). Dotframe reads what you're playing in Spotify on
+-- your PC or phone and shows its lyrics in game. With Spotify Premium the
+-- player buttons also control Spotify. Audio still plays in Spotify itself:
+-- Roblox can't play Spotify's audio.
+-- Login is your own Spotify developer app (Client ID + Client Secret), saved in
+-- Dotframe/Spotify.json on your computer, never in config files.
+--------------------------------------------------------------------------------
 
-	local sound = create("Sound", { Name = "DotframeMusic", Volume = s.CurrentValue, Looped = s.Loop == "One", Parent = SoundService })
-	maid:Give(sound)
-	local view = LyricsView.new(win._gui and win._gui.Parent or LocalPlayer:FindFirstChildOfClass("PlayerGui"), {
-		Position = s.LyricsPosition, Color = s.LyricsColor,
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function base64(data)
+	local out = {}
+	for i = 1, #data, 3 do
+		local a, b, c = string.byte(data, i, i + 2)
+		local n = a * 65536 + (b or 0) * 256 + (c or 0)
+		local c1, c2 = math.floor(n / 262144) % 64, math.floor(n / 4096) % 64
+		local c3, c4 = math.floor(n / 64) % 64, n % 64
+		table.insert(out, string.sub(B64, c1 + 1, c1 + 1) .. string.sub(B64, c2 + 1, c2 + 1)
+			.. (b and string.sub(B64, c3 + 1, c3 + 1) or "=") .. (c and string.sub(B64, c4 + 1, c4 + 1) or "="))
+	end
+	return table.concat(out)
+end
+Dotframe._base64 = base64
+
+-- The executor's HTTP request function (needed for headers and POST).
+local function httpRequest(opts)
+	local req = fn(request) or fn(http_request)
+		or (type(syn) == "table" and fn(syn.request))
+		or (type(http) == "table" and fn(http.request))
+		or (type(fluxus) == "table" and fn(fluxus.request))
+	if not req then
+		return nil, "Your executor has no request function"
+	end
+	local ok, res = pcall(req, opts)
+	if not ok or type(res) ~= "table" then
+		return nil, tostring(res)
+	end
+	return res
+end
+
+local SPOTIFY_FILE = "Dotframe/Spotify.json"
+local SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
+local SPOTIFY_SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state"
+
+local Spotify = { ClientId = nil, ClientSecret = nil, RefreshToken = nil, Token = nil, Expires = 0, Premium = nil }
+Dotframe.Spotify = Spotify
+
+function Spotify.Load()
+	if not Dotframe:HasFileSystem() then
+		return false
+	end
+	local ok, data = pcall(function()
+		return FS.isfile(SPOTIFY_FILE) and HttpService:JSONDecode(FS.read(SPOTIFY_FILE))
+	end)
+	if ok and type(data) == "table" and data.RefreshToken then
+		Spotify.ClientId, Spotify.ClientSecret, Spotify.RefreshToken = data.ClientId, data.ClientSecret, data.RefreshToken
+		return true
+	end
+	return false
+end
+
+function Spotify.Save()
+	if not Dotframe:HasFileSystem() then
+		return
+	end
+	pcall(function()
+		ensureFolder("Dotframe")
+		FS.write(SPOTIFY_FILE, HttpService:JSONEncode({
+			ClientId = Spotify.ClientId, ClientSecret = Spotify.ClientSecret, RefreshToken = Spotify.RefreshToken,
+		}))
+	end)
+end
+
+function Spotify.IsConnected()
+	return Spotify.RefreshToken ~= nil and Spotify.ClientId ~= nil and Spotify.ClientSecret ~= nil
+end
+
+function Spotify.Forget()
+	Spotify.RefreshToken, Spotify.Token, Spotify.Expires, Spotify.Premium = nil, nil, 0, nil
+	if FS.delfile then
+		pcall(FS.delfile, SPOTIFY_FILE)
+	end
+end
+
+function Spotify.LoginUrl(clientId)
+	Spotify.ClientId = clientId
+	return "https://accounts.spotify.com/authorize?response_type=code&client_id=" .. urlEncode(clientId)
+		.. "&scope=" .. urlEncode(SPOTIFY_SCOPES) .. "&redirect_uri=" .. urlEncode(SPOTIFY_REDIRECT)
+end
+
+local function tokenRequest(body)
+	local res, err = httpRequest({
+		Url = "https://accounts.spotify.com/api/token", Method = "POST", Body = body,
+		Headers = {
+			["Content-Type"] = "application/x-www-form-urlencoded",
+			["Authorization"] = "Basic " .. base64(tostring(Spotify.ClientId) .. ":" .. tostring(Spotify.ClientSecret)),
+		},
 	})
-	maid:Give(view.gui)
+	if not res then
+		return false, err
+	end
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(res.Body)
+	end)
+	if res.StatusCode ~= 200 or not ok or type(data) ~= "table" or not data.access_token then
+		local reason = ok and type(data) == "table" and (data.error_description or data.error) or ("HTTP " .. tostring(res.StatusCode))
+		return false, tostring(reason)
+	end
+	Spotify.Token = data.access_token
+	Spotify.Expires = os.clock() + (tonumber(data.expires_in) or 3600) - 60
+	if data.refresh_token then
+		Spotify.RefreshToken = data.refresh_token
+	end
+	Spotify.Save()
+	return true
+end
 
-	local VIZ_COLS, VIZ_ROWS = 44, 4
-	local row = self:_row(158, "MusicPlayer")
-	row.ClipsDescendants = true
+-- Takes the address the browser lands on after logging in (or just the code).
+function Spotify.Connect(clientId, clientSecret, address)
+	Spotify.ClientId = trim(clientId or Spotify.ClientId)
+	Spotify.ClientSecret = trim(clientSecret or Spotify.ClientSecret)
+	address = trim(address)
+	local code = string.match(address, "[?&]code=([^&#]+)") or (not string.find(address, "[=/?]") and address) or nil
+	if Spotify.ClientId == "" or Spotify.ClientSecret == "" then
+		return false, "Enter the Client ID and Client Secret first"
+	end
+	if not code or code == "" then
+		local denied = string.match(address, "[?&]error=([^&#]+)")
+		return false, denied and ("Spotify said: " .. denied) or "Paste the full address from the browser"
+	end
+	return tokenRequest("grant_type=authorization_code&code=" .. urlEncode(code) .. "&redirect_uri=" .. urlEncode(SPOTIFY_REDIRECT))
+end
 
-	-- Cover: shrinks a little while paused, like Apple Music.
-	local cover = create("Frame", { Position = UDim2.fromOffset(14, 14), Size = UDim2.fromOffset(100, 100), BorderSizePixel = 0, Parent = row })
-	round(cover, UDim.new(0, 16))
+function Spotify.Refresh()
+	if not Spotify.IsConnected() then
+		return false, "Not connected"
+	end
+	return tokenRequest("grant_type=refresh_token&refresh_token=" .. urlEncode(Spotify.RefreshToken))
+end
+
+-- Spotify.Api("GET", "/me/player") -> status, data
+function Spotify.Api(method, path, body)
+	if not Spotify.IsConnected() then
+		return 0, nil
+	end
+	for attempt = 1, 2 do
+		if not Spotify.Token or os.clock() > Spotify.Expires then
+			local ok, err = Spotify.Refresh()
+			if not ok then
+				return 401, { error = err }
+			end
+		end
+		local res = httpRequest({
+			Url = "https://api.spotify.com/v1" .. path, Method = method,
+			Headers = { ["Authorization"] = "Bearer " .. Spotify.Token, ["Content-Type"] = "application/json" },
+			Body = body or (method ~= "GET" and "" or nil),
+		})
+		if not res then
+			return 0, nil
+		end
+		if res.StatusCode == 401 and attempt == 1 then
+			Spotify.Token = nil
+		else
+			local data
+			if type(res.Body) == "string" and res.Body ~= "" then
+				local ok, decoded = pcall(function()
+					return HttpService:JSONDecode(res.Body)
+				end)
+				data = ok and decoded or nil
+			end
+			return res.StatusCode, data
+		end
+	end
+	return 401, nil
+end
+
+-- Downloads an image (Spotify album art) into the workspace so Roblox can show it.
+local function remoteImage(url, key)
+	if not (url and getAsset and FS.write) then
+		return nil
+	end
+	local path = "Dotframe/Cache/" .. cleanName(key) .. ".jpg"
+	local ok = pcall(function()
+		if not FS.isfile(path) then
+			ensureFolder("Dotframe/Cache")
+			FS.write(path, game:HttpGet(url))
+		end
+	end)
+	if not ok then
+		return nil
+	end
+	local okAsset, asset = pcall(getAsset, path)
+	return okAsset and asset or nil
+end
+
+
+--------------------------------------------------------------------------------
+-- This PC: a small PowerShell helper reads what Windows is playing (Spotify,
+-- SoundCloud or YouTube in a browser, most music apps) and writes it to
+-- workspace/Dotframe/NowPlaying/nowplaying.json. Dotframe writes the helper
+-- there for you; double-click Start-NowPlaying.bat to run it.
+--------------------------------------------------------------------------------
+
+local PC_DIR = "Dotframe/NowPlaying"
+local PC_FILE = PC_DIR .. "/nowplaying.json"
+local PC_CMD = PC_DIR .. "/command.txt"
+local PC_BAT = "@echo off\r\ntitle Dotframe Now Playing\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0DotframeNowPlaying.ps1\"\r\npause\r\n"
+local PC_SCRIPT = [==[
+<#
+    Dotframe Now Playing helper (Windows 10/11)
+
+    Reads what Windows is playing (the same info as the media pop-up you see when you press
+    a volume key): Spotify, SoundCloud or YouTube in a browser, and most music apps.
+    It writes it to nowplaying.json next to this script, so Dotframe can show the lyrics in
+    Roblox. Dotframe sends play/pause/skip/seek back through command.txt.
+
+    How to run: double-click Start-NowPlaying.bat in the same folder.
+    Or: powershell -ExecutionPolicy Bypass -File DotframeNowPlaying.ps1
+    Keep the window open while you play. Close it (or press Ctrl+C) to stop.
+
+    It only reads and writes files in its own folder. It sends nothing over the internet.
+#>
+param([string]$Folder = "")
+
+# The media API needs Windows PowerShell 5.1 (powershell.exe), not PowerShell 7.
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+    $ps51 = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    if ($Folder) { $argList += @("-Folder", $Folder) }
+    & $ps51 @argList
+    exit
+}
+
+$ErrorActionPreference = "Stop"
+$Host.UI.RawUI.WindowTitle = "Dotframe Now Playing"
+
+# Where to write: the folder this script is in (Dotframe puts it in workspace\Dotframe\NowPlaying).
+if (-not $Folder) { $Folder = $PSScriptRoot }
+if (-not (Test-Path -LiteralPath $Folder)) { New-Item -ItemType Directory -Path $Folder | Out-Null }
+$outFile = Join-Path $Folder "nowplaying.json"
+$tmpFile = Join-Path $Folder "nowplaying.tmp"
+$cmdFile = Join-Path $Folder "command.txt"
+$utf8 = New-Object System.Text.UTF8Encoding $false
+
+if ((Split-Path $Folder -Leaf) -ne "NowPlaying") {
+    Write-Host "Note: this script isn't in a Dotframe\NowPlaying folder." -ForegroundColor Yellow
+    Write-Host "Dotframe reads workspace\Dotframe\NowPlaying\nowplaying.json, so run the copy Dotframe made there," -ForegroundColor Yellow
+    Write-Host "or start this one with: -Folder ""<your executor's workspace>\Dotframe\NowPlaying""" -ForegroundColor Yellow
+}
+
+# Windows media session API (WinRT) from PowerShell.
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType = WindowsRuntime]
+    $null = [Windows.Media.MediaPlaybackAutoRepeatMode, Windows.Media, ContentType = WindowsRuntime]
+} catch {
+    Write-Host "This needs Windows 10 (1809 or newer) or Windows 11." -ForegroundColor Red
+    Write-Host $_.Exception.Message
+    Read-Host "Press Enter to close"
+    exit 1
+}
+
+$asTaskOp = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+} | Select-Object -First 1
+
+function Await($operation, [Type]$resultType) {
+    $task = $asTaskOp.MakeGenericMethod($resultType).Invoke($null, @($operation))
+    if (-not $task.Wait(3000)) { return $null }
+    return $task.Result
+}
+
+$managerType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]
+$manager = Await ($managerType::RequestAsync()) $managerType
+if (-not $manager) {
+    Write-Host "Couldn't reach the Windows media service." -ForegroundColor Red
+    Read-Host "Press Enter to close"
+    exit 1
+}
+
+# Prefer whatever is playing; otherwise the session Windows shows as current.
+function Get-Session {
+    $current = $manager.GetCurrentSession()
+    if ($current -and "$($current.GetPlaybackInfo().PlaybackStatus)" -eq "Playing") { return $current }
+    foreach ($s in @($manager.GetSessions())) {
+        if ("$($s.GetPlaybackInfo().PlaybackStatus)" -eq "Playing") { return $s }
+    }
+    return $current
+}
+
+function Save-Cover($props, [string]$basePath) {
+    try {
+        if (-not $props.Thumbnail) { return "" }
+        $stream = Await ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+        if (-not $stream) { return "" }
+        $ext = "png"
+        if ("$($stream.ContentType)" -match "jpe?g") { $ext = "jpg" }
+        $path = "$basePath.$ext"
+        $net = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
+        $file = [System.IO.File]::Create($path)
+        try { $net.CopyTo($file) } finally { $file.Dispose(); $net.Dispose() }
+        return (Split-Path $path -Leaf)
+    } catch {
+        return ""
+    }
+}
+
+function Run-Command($session, [string]$line) {
+    $parts = $line.Trim() -split " ", 3
+    if ($parts.Count -lt 2 -or -not $session) { return }
+    $action = $parts[1]
+    $value = if ($parts.Count -ge 3) { $parts[2] } else { "" }
+    try {
+        switch ($action) {
+            "play"      { $null = Await ($session.TryPlayAsync()) ([bool]) }
+            "pause"     { $null = Await ($session.TryPauseAsync()) ([bool]) }
+            "playpause" { $null = Await ($session.TryTogglePlayPauseAsync()) ([bool]) }
+            "next"      { $null = Await ($session.TrySkipNextAsync()) ([bool]) }
+            "previous"  { $null = Await ($session.TrySkipPreviousAsync()) ([bool]) }
+            "seek" {
+                $ticks = [long]([double]::Parse($value, [Globalization.CultureInfo]::InvariantCulture) * 10000000)
+                $null = Await ($session.TryChangePlaybackPositionAsync($ticks)) ([bool])
+            }
+            "shuffle"   { $null = Await ($session.TryChangeShuffleActiveAsync($value -eq "true")) ([bool]) }
+            "repeat" {
+                $mode = [Windows.Media.MediaPlaybackAutoRepeatMode]::None
+                if ($value -eq "track") { $mode = [Windows.Media.MediaPlaybackAutoRepeatMode]::Track }
+                if ($value -eq "list") { $mode = [Windows.Media.MediaPlaybackAutoRepeatMode]::List }
+                $null = Await ($session.TryChangeAutoRepeatModeAsync($mode)) ([bool])
+            }
+        }
+        Write-Host ("  > " + $action + " " + $value)
+    } catch {
+        Write-Host ("  > " + $action + " failed: " + $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
+# Ignore a command left over from last time.
+$lastCommand = ""
+if (Test-Path -LiteralPath $cmdFile) { $lastCommand = [System.IO.File]::ReadAllText($cmdFile) }
+
+Write-Host ""
+Write-Host "  Dotframe Now Playing is running." -ForegroundColor Green
+Write-Host "  Writing to: $outFile"
+Write-Host "  In Roblox: Music tab > Play from > This PC. Keep this window open."
+Write-Host ""
+
+$seq = 0
+$lastTrack = $null
+$cover = ""
+$coverCount = 0
+$lastShown = ""
+
+while ($true) {
+    $data = [ordered]@{
+        v = 1; seq = 0; written = 0; app = ""; title = ""; artist = ""; album = ""
+        status = "None"; position = 0.0; duration = 0.0; cover = ""; track = ""
+        shuffle = $false; repeat = "none"; canSeek = $false
+    }
+    $session = $null
+    try {
+        $session = Get-Session
+        if ($session) {
+            $props = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+            $timeline = $session.GetTimelineProperties()
+            $playback = $session.GetPlaybackInfo()
+            $status = "$($playback.PlaybackStatus)"
+            $position = $timeline.Position.TotalSeconds
+            if ($status -eq "Playing" -and $timeline.LastUpdatedTime.Year -gt 2000) {
+                $position += ([DateTimeOffset]::Now - $timeline.LastUpdatedTime).TotalSeconds
+            }
+            $duration = ($timeline.EndTime - $timeline.StartTime).TotalSeconds
+            if ($duration -gt 0 -and $position -gt $duration) { $position = $duration }
+            if ($position -lt 0) { $position = 0 }
+
+            $data.app = "$($session.SourceAppUserModelId)"
+            $data.status = $status
+            $data.position = [Math]::Round($position, 3)
+            $data.duration = [Math]::Round([Math]::Max(0, $duration), 3)
+            $data.canSeek = [bool]$playback.Controls.IsPlaybackPositionEnabled
+            if ($playback.IsShuffleActive -ne $null) { $data.shuffle = [bool]$playback.IsShuffleActive }
+            if ($playback.AutoRepeatMode -ne $null) { $data.repeat = "$($playback.AutoRepeatMode)".ToLower() }
+            if ($props) {
+                $data.title = "$($props.Title)"
+                $data.artist = "$($props.Artist)"
+                $data.album = "$($props.AlbumTitle)"
+            }
+            $track = "$($data.title)|$($data.artist)"
+            $data.track = $track
+            if ($track -ne $lastTrack -and $props) {
+                $lastTrack = $track
+                Get-ChildItem -LiteralPath $Folder -Filter "cover_*" -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
+                $coverCount++
+                $cover = Save-Cover $props (Join-Path $Folder "cover_$coverCount")
+                if ($data.title) { Write-Host ("  Now playing: " + $data.title + " - " + $data.artist + "  (" + $data.app + ")") }
+            }
+            $data.cover = $cover
+        }
+    } catch {
+        $message = $_.Exception.Message
+        if ($message -ne $lastShown) {
+            $lastShown = $message
+            Write-Host ("  " + $message) -ForegroundColor Yellow
+        }
+    }
+
+    $seq++
+    $data.seq = $seq
+    $data.written = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    try {
+        [System.IO.File]::WriteAllText($tmpFile, ($data | ConvertTo-Json -Compress), $utf8)
+        Move-Item -LiteralPath $tmpFile -Destination $outFile -Force
+    } catch { }
+
+    # Commands from Dotframe: "<id> <action> <value>".
+    try {
+        if (Test-Path -LiteralPath $cmdFile) {
+            $line = [System.IO.File]::ReadAllText($cmdFile)
+            if ($line -and $line -ne $lastCommand) {
+                $lastCommand = $line
+                Run-Command $session $line
+            }
+        }
+    } catch { }
+
+    Start-Sleep -Milliseconds 400
+}
+]==]
+
+-- Writes the helper into the workspace. Some executors refuse .bat/.ps1 files:
+-- then they're saved with .txt added, and the player is told to rename them.
+local function installHelper()
+	if not Dotframe:HasFileSystem() then
+		return false, "Your executor has no file functions"
+	end
+	ensureFolder(PC_DIR)
+	local renamed = {}
+	local function put(name, content)
+		local ok = pcall(FS.write, PC_DIR .. "/" .. name, content)
+		if not ok then
+			ok = pcall(FS.write, PC_DIR .. "/" .. name .. ".txt", content)
+			if ok then
+				table.insert(renamed, name)
+			end
+		end
+		return ok
+	end
+	local okScript = put("DotframeNowPlaying.ps1", (string.gsub(PC_SCRIPT, "\r?\n", "\r\n")))
+	local okBat = put("Start-NowPlaying.bat", PC_BAT)
+	if not (okScript and okBat) then
+		return false, "Couldn't write the helper files"
+	end
+	return true, renamed
+end
+Dotframe.InstallNowPlayingHelper = function()
+	return installHelper()
+end
+
+-- "Artist - Song (Official Video)" from a YouTube tab becomes Song / Artist.
+local BROWSERS = { "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "arc" }
+local NOISE = { "official", "lyric", "audio", "video", "visuali", "hd", "4k", "mv", "remaster", "explicit" }
+local function cleanSongName(title, artist, app)
+	title, artist = trim(title), trim(artist)
+	artist = trim((string.gsub(string.gsub(artist, "%s*%-%s*Topic$", ""), "VEVO$", "")))
+	title = trim((string.gsub(title, "%s*[%(%[]([^%)%]]*)[%)%]]", function(inner)
+		local l = string.lower(inner)
+		for _, w in ipairs(NOISE) do
+			if string.find(l, w, 1, true) then
+				return ""
+			end
+		end
+		return nil
+	end)))
+	local fromBrowser = false
+	local lowerApp = string.lower(tostring(app or ""))
+	for _, b in ipairs(BROWSERS) do
+		if string.find(lowerApp, b, 1, true) then
+			fromBrowser = true
+		end
+	end
+	if fromBrowser or artist == "" then
+		local dashed = string.gsub(string.gsub(title, "\226\128\147", "-"), "\226\128\148", "-")
+		local a, t = string.match(dashed, "^(.-)%s+%-%s+(.+)$")
+		if a and t then
+			artist, title = trim(a), trim(t)
+		end
+	end
+	return title ~= "" and title or "Untitled", artist
+end
+Dotframe._cleanSongName = cleanSongName
+
+-- Card (in a tab) and widget (floating) layouts of the same player.
+local PLAYER_LAYOUTS = {
+	card = { pad = 14, cover = 100, infoX = 128, infoY = 12, title = 14, artist = 36, bar = 60, times = 67, controls = 78, vizY = 128, vizRows = 4, vizCols = 44, height = 158 },
+	widget = { pad = 8, cover = 72, infoX = 92, infoY = 8, title = 13, artist = 33, bar = 54, times = 61, controls = 72, vizY = 122, vizRows = 3, vizCols = 30, height = 140, collapsed = 88 },
+}
+
+-- Builds one view of the player inside `root`. `act` holds what the buttons do.
+local function buildPlayerUI(root, L, s, act, maid, compact)
+	local ui = { Alive = true, Compact = compact, buttons = {}, lastSec = -1 }
+	local cover = create("Frame", { Position = UDim2.fromOffset(L.pad, L.pad), Size = UDim2.fromOffset(L.cover, L.cover), BorderSizePixel = 0, Parent = root })
+	round(cover, UDim.new(0, compact and 12 or 16))
 	local coverScale = create("UIScale", { Scale = 0.92, Parent = cover })
 	local coverImg = create("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, Image = "", Parent = cover })
-	round(coverImg, UDim.new(0, 16))
-	local coverGlyph = DotIcon.new(cover, "note", 4, 2)
+	round(coverImg, UDim.new(0, compact and 12 or 16))
+	local coverGlyph = DotIcon.new(cover, "note", compact and 3 or 4, 2)
+	local coverHit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Parent = cover })
 
-	local info = create("Frame", { Position = UDim2.fromOffset(128, 12), Size = UDim2.new(1, -142, 0, 110), BackgroundTransparency = 1, Parent = row })
-	local eyebrow = label(info, "NOT PLAYING", 10, FONT_MONO_BOLD, { Size = UDim2.new(1, -50, 0, 14) })
-	local counter = label(info, "", 10, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(50, 14), TextXAlignment = Enum.TextXAlignment.Right })
-	local title = label(info, #s.Tracks > 0 and "Press play" or "No songs", 16, FONT_BOLD, { Position = UDim2.fromOffset(0, 14), Size = UDim2.new(1, 0, 0, 22) })
-	local artist = label(info, s.Name, 13, FONT_UI, { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 0, 16) })
+	local info = create("Frame", {
+		Position = UDim2.fromOffset(L.infoX, L.infoY), Size = UDim2.new(1, -(L.infoX + L.pad), 0, L.controls + 34),
+		BackgroundTransparency = 1, Parent = root,
+	})
+	local eyebrow = label(info, "NOT PLAYING", 10, FONT_MONO_BOLD, { Size = UDim2.new(1, compact and -40 or -50, 0, 14) })
+	local counter = label(info, "", 10, FONT_MONO_BOLD, {
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(50, 14),
+		TextXAlignment = Enum.TextXAlignment.Right, Visible = not compact,
+	})
+	local title = label(info, "", compact and 15 or 16, FONT_BOLD, { Position = UDim2.fromOffset(0, L.title), Size = UDim2.new(1, compact and -40 or 0, 0, 22) })
+	local artist = label(info, "", compact and 12 or 13, FONT_UI, { Position = UDim2.fromOffset(0, L.artist), Size = UDim2.new(1, compact and -40 or 0, 0, 16) })
 
-	local bar = create("Frame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.new(1, 0, 0, 4), BorderSizePixel = 0, Parent = info })
+	local bar = create("Frame", { Position = UDim2.fromOffset(0, L.bar), Size = UDim2.new(1, 0, 0, 4), BorderSizePixel = 0, Parent = info })
 	round(bar)
 	local fill = create("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0, Parent = bar })
 	round(fill)
 	local knob = create("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(0, 0), BorderSizePixel = 0, Parent = bar })
 	round(knob)
 	local barHit = create("TextButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = "", Parent = bar })
-	local tNow = label(info, "0:00", 10, FONT_MONO, { Position = UDim2.fromOffset(0, 67), Size = UDim2.new(0.5, 0, 0, 12) })
-	local tEnd = label(info, "0:00", 10, FONT_MONO, { Position = UDim2.new(0.5, 0, 0, 67), Size = UDim2.new(0.5, 0, 0, 12), TextXAlignment = Enum.TextXAlignment.Right })
+	local tNow = label(info, "0:00", 10, FONT_MONO, { Position = UDim2.fromOffset(0, L.times), Size = UDim2.new(0.5, 0, 0, 12) })
+	local tEnd = label(info, "0:00", 10, FONT_MONO, { Position = UDim2.new(0.5, 0, 0, L.times), Size = UDim2.new(0.5, 0, 0, 12), TextXAlignment = Enum.TextXAlignment.Right })
 
-	local controls = create("Frame", { Position = UDim2.fromOffset(-6, 78), Size = UDim2.new(1, 6, 0, 34), BackgroundTransparency = 1, Parent = info })
-	local buttons = {}
-	local function control(icon, x, size, rightAligned, primary)
+	local controls = create("Frame", { Position = UDim2.fromOffset(-6, L.controls), Size = UDim2.new(1, 6, 0, 34), BackgroundTransparency = 1, Parent = info })
+	local function control(icon, x, size, rightAligned, primary, parent)
 		local b = create("TextButton", {
 			AnchorPoint = Vector2.new(rightAligned and 1 or 0, 0.5), Position = UDim2.new(rightAligned and 1 or 0, x, 0.5, 0),
 			Size = UDim2.fromOffset(size, size), BackgroundTransparency = primary and 0 or 1, Text = "",
-			AutoButtonColor = false, BorderSizePixel = 0, Parent = controls,
+			AutoButtonColor = false, BorderSizePixel = 0, Parent = parent or controls,
 		})
 		round(b)
-		local glyph = DotIcon.new(b, icon, 2, primary and 0 or 1)
-		local entry = { Button = b, Icon = glyph, Primary = primary }
-		table.insert(buttons, entry)
+		local entry = { Button = b, Icon = DotIcon.new(b, icon, 2, primary and 0 or 1), Primary = primary }
+		table.insert(ui.buttons, entry)
 		maid:Give(b.MouseEnter:Connect(function()
 			if not primary then
 				Anim.to(b, { BackgroundTransparency = Theme.FieldTransparency }, 0.12)
@@ -5106,28 +5622,35 @@ function Tab:CreateMusicPlayer(s)
 		end))
 		return entry
 	end
-	local shuffleB = control("shuffle", 0, 30)
-	local prevB = control("prev", 34, 30)
-	local playB = control("play", 68, 34, false, true)
-	local nextB = control("next", 106, 30)
-	local loopB = control(s.Loop == "One" and "repeatOne" or "repeat", 140, 30)
+	ui.shuffle = control("shuffle", 0, 30)
+	ui.prev = control("prev", 34, 30)
+	ui.play = control("play", 68, 34, false, true)
+	ui.next = control("next", 106, 30)
+	ui.loop = control("repeat", 140, 30)
 	local volBar = create("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -4, 0.5, 0), Size = UDim2.fromOffset(52, 4), BorderSizePixel = 0, Parent = controls })
 	round(volBar)
 	local volFill = create("Frame", { Size = UDim2.fromScale(s.CurrentValue, 1), BorderSizePixel = 0, Parent = volBar })
 	round(volFill)
 	local volHit = create("TextButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = "", Parent = volBar })
-	local volB = control(s.CurrentValue > 0 and "volume" or "mute", -60, 30, true)
-	local lyricsB = control("lyrics", -94, 30, true)
+	ui.vol = control(s.CurrentValue > 0 and "volume" or "mute", -60, 30, true)
+	ui.lyrics = control("lyrics", -94, 30, true)
+	-- Compact widget: a play button next to the title while folded.
+	if compact then
+		ui.mini = control("play", -2, 32, true, true, info)
+		ui.mini.Button.AnchorPoint = Vector2.new(1, 0)
+		ui.mini.Button.Position = UDim2.new(1, 0, 0, L.title + 2)
+	end
 
-	-- Visualizer: a row of dot columns along the bottom.
-	local viz = create("Frame", { Position = UDim2.fromOffset(16, 128), Size = UDim2.new(1, -32, 0, VIZ_ROWS * 5 - 2), BackgroundTransparency = 1, Parent = row })
+	local viz = create("Frame", {
+		Position = UDim2.fromOffset(L.pad + 2, L.vizY), Size = UDim2.new(1, -(2 * L.pad + 4), 0, L.vizRows * 5 - 2),
+		BackgroundTransparency = 1, Parent = root,
+	})
 	local vizDots, lit, levels = {}, {}, {}
-	for c = 1, VIZ_COLS do
-		vizDots[c] = {}
-		lit[c], levels[c] = 0, 0
-		for r = 1, VIZ_ROWS do
+	for c = 1, L.vizCols do
+		vizDots[c], lit[c], levels[c] = {}, 0, 0
+		for r = 1, L.vizRows do
 			local d = create("Frame", {
-				AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new((c - 1) / (VIZ_COLS - 1), 0, 1, -(r - 1) * 5),
+				AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new((c - 1) / (L.vizCols - 1), 0, 1, -(r - 1) * 5),
 				Size = UDim2.fromOffset(3, 3), BorderSizePixel = 0, BackgroundTransparency = 0.88, Parent = viz,
 			})
 			round(d)
@@ -5135,7 +5658,7 @@ function Tab:CreateMusicPlayer(s)
 		end
 	end
 
-	local function paintAll()
+	function ui:Paint()
 		cover.BackgroundColor3 = Theme.Field
 		cover.BackgroundTransparency = Theme.FieldTransparency
 		coverGlyph:SetColor(Theme.SubText)
@@ -5152,7 +5675,8 @@ function Tab:CreateMusicPlayer(s)
 		volBar.BackgroundColor3 = Theme.Track
 		volBar.BackgroundTransparency = Theme.TrackTransparency
 		volFill.BackgroundColor3 = Theme.Text
-		for _, e in ipairs(buttons) do
+		local can = act.canControl()
+		for _, e in ipairs(ui.buttons) do
 			if e.Primary then
 				e.Button.BackgroundColor3 = Theme.Active
 				e.Icon:SetColor(Theme.OnActive)
@@ -5161,44 +5685,57 @@ function Tab:CreateMusicPlayer(s)
 				e.Icon:SetColor(Theme.SubText)
 			end
 		end
-		shuffleB.Icon:SetColor(s.Shuffle and Theme.Accent or Theme.SubText)
-		loopB.Icon:SetColor(s.Loop ~= "Off" and Theme.Accent or Theme.SubText)
-		lyricsB.Icon:SetColor(s.ShowLyrics and Theme.Accent or Theme.SubText)
-		for c = 1, VIZ_COLS do
-			for r = 1, VIZ_ROWS do
-				vizDots[c][r].BackgroundColor3 = r == VIZ_ROWS and Theme.Accent or Theme.Text
+		ui.shuffle.Icon:SetColor(s.Shuffle and Theme.Accent or Theme.SubText)
+		ui.loop.Icon:SetColor(s.Loop ~= "Off" and Theme.Accent or Theme.SubText)
+		ui.lyrics.Icon:SetColor(s.ShowLyrics and Theme.Accent or Theme.SubText)
+		ui.loop.Icon:Set(s.Loop == "One" and "repeatOne" or "repeat")
+		ui.vol.Icon:Set(s.CurrentValue > 0 and "volume" or "mute")
+		volFill.Size = UDim2.fromScale(s.CurrentValue, 1)
+		for _, e in ipairs({ ui.shuffle, ui.prev, ui.next, ui.loop }) do
+			e.Button.Active = can
+			e.Icon.Frame.Visible = true
+			for _, d in ipairs(e.Icon._pool) do
+				d.BackgroundTransparency = can and 0 or 0.7
+			end
+		end
+		for c = 1, L.vizCols do
+			for r = 1, L.vizRows do
+				vizDots[c][r].BackgroundColor3 = r == L.vizRows and Theme.Accent or Theme.Text
 			end
 		end
 	end
-	paint(paintAll)
 
-	-- Narrow rows (columns, phones) drop the extra buttons.
-	local function fit()
+	-- Narrow views drop the extra buttons.
+	function ui:Fit()
 		local w = info.AbsoluteSize.X
 		if w <= 0 then
 			return
 		end
-		volBar.Visible = w >= 300
-		volB.Button.Position = UDim2.new(1, w >= 300 and -60 or 0, 0.5, 0)
-		lyricsB.Button.Position = UDim2.new(1, w >= 300 and -94 or -34, 0.5, 0)
-		shuffleB.Button.Visible = w >= 240
-		loopB.Button.Visible = w >= 240
-		local shift = w >= 240 and 0 or -34
-		prevB.Button.Position = UDim2.new(0, 34 + shift, 0.5, 0)
-		playB.Button.Position = UDim2.new(0, 68 + shift, 0.5, 0)
-		nextB.Button.Position = UDim2.new(0, 106 + shift, 0.5, 0)
+		local wide, mid = w >= 300, w >= 205
+		volBar.Visible = wide
+		ui.vol.Button.Visible = mid
+		ui.vol.Button.Position = UDim2.new(1, wide and -60 or 0, 0.5, 0)
+		ui.lyrics.Button.Position = UDim2.new(1, wide and -94 or (mid and -34 or 0), 0.5, 0)
+		ui.shuffle.Button.Visible = mid
+		ui.loop.Button.Visible = mid
+		local shift = mid and 0 or -34
+		ui.prev.Button.Position = UDim2.new(0, 34 + shift, 0.5, 0)
+		ui.play.Button.Position = UDim2.new(0, 68 + shift, 0.5, 0)
+		ui.next.Button.Position = UDim2.new(0, 106 + shift, 0.5, 0)
 	end
-	maid:Give(info:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit))
-	fit()
+	maid:Give(info:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		ui:Fit()
+	end))
+	ui:Fit()
 
 	local textBase = {}
-	local function swapText(lbl, text)
+	local function swapText(lbl, text, animated)
 		text = tostring(text or "")
 		if lbl.Text == text then
 			return
 		end
 		lbl.Text = text
-		if Anim.Reduce then
+		if Anim.Reduce or not animated then
 			return
 		end
 		local base = textBase[lbl] or lbl.Position
@@ -5208,31 +5745,268 @@ function Tab:CreateMusicPlayer(s)
 		Anim.to(lbl, { Position = base, TextTransparency = 0 }, 0.4)
 	end
 
-	-- Playback loop: only runs while a song plays.
-	local conn, acc, peak, clock, lastSec, scrubbing, startedAt = nil, 0, 1, 0, -1, nil, 0
-	local warnedLoad = {}
-	-- If a song's audio won't load, its lyrics run on a timer instead so they
-	-- can still be previewed.
-	local virtual, vT, vLen = false, 0, 0
-	local function showTime(t, len)
+	function ui:SetInfo(info2, animated)
+		swapText(title, info2.Title, animated)
+		swapText(artist, info2.Artist, animated)
+		counter.Text = info2.Counter or ""
+		ui:SetCover(info2.Image)
+		if animated and not Anim.Reduce then
+			coverScale.Scale = 0.85
+			Anim.to(coverScale, { Scale = s.Playing and 1 or 0.92 }, 0.5)
+		end
+	end
+	function ui:SetCover(image)
+		coverImg.Image = image or ""
+		coverGlyph.Frame.Visible = image == nil or image == ""
+	end
+	function ui:SetEyebrow(text)
+		eyebrow.Text = text
+		eyebrow.TextColor3 = s.Playing and Theme.Accent or Theme.SubText
+	end
+	function ui:SetPlaying(on)
+		ui.play.Icon:Set(on and "pause" or "play")
+		if ui.mini then
+			ui.mini.Icon:Set(on and "pause" or "play")
+		end
+		Anim.to(coverScale, { Scale = on and 1 or 0.92 }, 0.5)
+	end
+	function ui:SetTime(t, len)
+		if ui.scrubbing then
+			return
+		end
 		local p = len > 0 and math.clamp(t / len, 0, 1) or 0
 		fill.Size = UDim2.fromScale(p, 1)
 		knob.Position = UDim2.fromScale(p, 0.5)
 		local sec = math.floor(t)
-		if sec ~= lastSec then
-			lastSec = sec
+		if sec ~= ui.lastSec then
+			ui.lastSec = sec
 			tNow.Text = fmtTime(t)
 			tEnd.Text = len > 0 and ("-" .. fmtTime(len - t)) or "0:00"
 		end
 	end
-	local function frame(dt)
-		acc = acc + dt
-		if acc < 1 / 30 then
+	function ui:Levels(v, step, clock)
+		for c = 1, L.vizCols do
+			local wob = (math.sin(clock * 3.1 + c * 0.7) + math.sin(clock * 5.3 + c * 1.9)) * 0.25 + 0.5
+			local bell = 1 - math.abs((c - L.vizCols / 2) / (L.vizCols / 2)) * 0.35
+			local target = v * bell * (0.4 + 0.6 * wob)
+			local lv = levels[c]
+			lv = target > lv and target or math.max(target, lv - step * 2.2)
+			levels[c] = lv
+			local n = math.floor(lv * L.vizRows + 0.35)
+			if n ~= lit[c] then
+				lit[c] = n
+				for r = 1, L.vizRows do
+					vizDots[c][r].BackgroundTransparency = r <= n and 0.1 or 0.88
+				end
+			end
+		end
+	end
+	function ui:Quiet()
+		for c = 1, L.vizCols do
+			levels[c] = 0
+			if lit[c] ~= 0 then
+				lit[c] = 0
+				for r = 1, L.vizRows do
+					Anim.to(vizDots[c][r], { BackgroundTransparency = 0.88 }, 0.4)
+				end
+			end
+		end
+	end
+
+	-- Buttons.
+	local function tap(entry, fnc)
+		maid:Give(entry.Button.Activated:Connect(function()
+			press(entry.Button)
+			fnc()
+		end))
+	end
+	tap(ui.play, act.toggle)
+	if ui.mini then
+		tap(ui.mini, act.toggle)
+	end
+	tap(ui.next, act.next)
+	tap(ui.prev, act.prev)
+	tap(ui.shuffle, act.shuffle)
+	tap(ui.loop, act.loop)
+	tap(ui.lyrics, act.lyrics)
+	tap(ui.vol, act.mute)
+	maid:Give(coverHit.Activated:Connect(function()
+		if act.cover then
+			act.cover(ui)
+		end
+	end))
+
+	local function scrub(hit, target, onMove, onEnd)
+		local dragging = false
+		local function at(x)
+			local a, w = target.AbsolutePosition.X, target.AbsoluteSize.X
+			return w > 0 and math.clamp((x - a) / w, 0, 1) or 0
+		end
+		maid:Give(hit.InputBegan:Connect(function(input)
+			if isPress(input) then
+				dragging = true
+				onMove(at(input.Position.X))
+			end
+		end))
+		maid:Give(UserInputService.InputChanged:Connect(function(input)
+			if dragging and isMove(input) then
+				onMove(at(input.Position.X))
+			end
+		end))
+		maid:Give(UserInputService.InputEnded:Connect(function(input)
+			if dragging and isPress(input) then
+				dragging = false
+				if onEnd then
+					onEnd()
+				end
+			end
+		end))
+	end
+	scrub(barHit, bar, function(p)
+		local len = act.length()
+		ui.scrubbing = nil
+		ui:SetTime(p * len, len)
+		ui.scrubbing = p * len
+		Anim.to(knob, { Size = UDim2.fromOffset(12, 12) }, 0.15)
+	end, function()
+		local target = ui.scrubbing
+		ui.scrubbing = nil
+		if target then
+			act.seek(target)
+		end
+		Anim.to(knob, { Size = UDim2.fromOffset(0, 0) }, 0.2)
+	end)
+	maid:Give(barHit.MouseEnter:Connect(function()
+		Anim.to(knob, { Size = UDim2.fromOffset(10, 10) }, 0.15)
+		Anim.to(bar, { Size = UDim2.new(1, 0, 0, 6) }, 0.15)
+	end))
+	maid:Give(barHit.MouseLeave:Connect(function()
+		if not ui.scrubbing then
+			Anim.to(knob, { Size = UDim2.fromOffset(0, 0) }, 0.2)
+		end
+		Anim.to(bar, { Size = UDim2.new(1, 0, 0, 4) }, 0.2)
+	end))
+	scrub(volHit, volBar, function(p)
+		act.volume(p)
+	end)
+
+	-- Widget: tap the cover to fold or unfold the controls.
+	function ui:SetExpanded(on, animated)
+		ui.Expanded = on and true or false
+		if not L.collapsed then
 			return
 		end
-		local step = acc
-		acc = 0
-		clock = clock + step
+		local h = ui.Expanded and L.height or L.collapsed
+		Anim.to(root, { Size = UDim2.new(1, 0, 0, h) }, animated and 0.4 or 0)
+		if ui.mini then
+			ui.mini.Button.Visible = not ui.Expanded
+		end
+		local fade = ui.Expanded and 0 or 1
+		Anim.to(tEnd, { TextTransparency = fade }, animated and 0.3 or 0)
+		Anim.to(tNow, { TextTransparency = fade }, animated and 0.3 or 0)
+	end
+
+	ui.Root = root
+	return ui
+end
+
+function Tab:CreateMusicPlayer(s)
+	s = s or {}
+	s.Type = "MusicPlayer"
+	s.Name = s.Name or "Music"
+	s.Tracks = s.Tracks or {}
+	s.CurrentValue = math.clamp(tonumber(s.Volume) or 0.5, 0, 1)
+	s.Shuffle = s.Shuffle == true
+	s.Loop = (s.Loop == "One" or s.Loop == "Off") and s.Loop or "All"
+	s.ShowLyrics = s.ShowLyrics ~= false
+	s.Index = 0
+	s.Playing = false
+	s.Source = "Songs"
+	s.TrackChanged = Signal.new()
+	s.SourceChanged = Signal.new()
+	local tab = self
+	local root = self._root or self
+	local win = self._window
+	local maid = win._maid
+	local offset = tonumber(s.LyricsOffset) or 0
+	local alive = true
+	maid:Give(function()
+		alive = false
+	end)
+
+	local sound = create("Sound", { Name = "DotframeMusic", Volume = s.CurrentValue, Looped = s.Loop == "One", Parent = SoundService })
+	maid:Give(sound)
+	local view = LyricsView.new(win._gui and win._gui.Parent or LocalPlayer:FindFirstChildOfClass("PlayerGui"), {
+		Position = s.LyricsPosition, Color = s.LyricsColor,
+	})
+	maid:Give(view.gui)
+
+	local uis = {}
+	local cur = { Title = #s.Tracks > 0 and "Press play" or "No songs", Artist = s.Name, Counter = "", Image = nil, Eyebrow = "NOT PLAYING" }
+	local function each(fnName, ...)
+		for _, ui in ipairs(uis) do
+			if ui.Alive then
+				ui[fnName](ui, ...)
+			end
+		end
+	end
+	local function setInfo(info, animated)
+		for k, v in pairs(info) do
+			cur[k] = v
+		end
+		each("SetInfo", cur, animated)
+	end
+	local function setEyebrow(text)
+		cur.Eyebrow = text
+		each("SetEyebrow", text)
+	end
+
+	local pc -- "This PC" state, filled in below
+	-- Remote state (Spotify) and the "lyrics only" timer.
+	local rs = { progress = 0, at = os.clock(), duration = 0, playing = false }
+	local manual = { start = os.clock(), pausedAt = 0, length = 0 }
+	local virtual, vT, vLen = false, 0, 0
+
+	local act = {}
+	function act.canControl()
+		if s.Source == "PC" then
+			return pc.online == true
+		end
+		if s.Source == "Spotify" then
+			return Spotify.Premium ~= false
+		end
+		return s.Source == "Songs"
+	end
+	function act.length()
+		if s.Source == "PC" then
+			return pc.duration
+		end
+		if s.Source == "Spotify" then
+			return rs.duration
+		elseif s.Source == "Lyrics" then
+			return manual.length
+		end
+		return virtual and vLen or (sound.TimeLength or 0)
+	end
+
+	-- Playback loop: only runs while something plays.
+	local conn, acc, peak, clock, startedAt = nil, 0, 1, 0, 0
+	local warnedLoad = {}
+	local function sample(step)
+		if s.Source == "PC" then
+			local t = pc.progress + (pc.playing and (os.clock() - pc.at) or 0)
+			if pc.duration > 0 then
+				t = math.min(t, pc.duration)
+			end
+			return t, pc.duration, 260 + 220 * math.sin(clock * 6.3) * math.sin(clock * 2.1)
+		end
+		if s.Source == "Spotify" then
+			local t = rs.progress + (rs.playing and (os.clock() - rs.at) or 0)
+			return math.min(t, rs.duration > 0 and rs.duration or t), rs.duration, 260 + 220 * math.sin(clock * 6.3) * math.sin(clock * 2.1)
+		elseif s.Source == "Lyrics" then
+			local t = s.Playing and (os.clock() - manual.start) or manual.pausedAt
+			return t, manual.length, 260 + 220 * math.sin(clock * 6.3) * math.sin(clock * 2.1)
+		end
 		local t = sound.TimePosition or 0
 		local len = sound.TimeLength or 0
 		local loud = sound.PlaybackLoudness or 0
@@ -5262,35 +6036,35 @@ function Tab:CreateMusicPlayer(s)
 			t, len = vT, vLen
 			loud = 260 + 220 * math.sin(clock * 6.3) * math.sin(clock * 2.1)
 			if vT >= vLen then
+				virtual = false
 				defer(function()
 					s:Next(true)
 				end)
-				virtual = false
 			end
 		end
+		return t, len, loud
+	end
+	local function frame(dt)
+		acc = acc + dt
+		if acc < 1 / 30 then
+			return
+		end
+		local step = acc
+		acc = 0
+		clock = clock + step
+		local t, len, loud = sample(step)
 		peak = math.max(peak * (1 - step * 0.2), loud, 1)
 		local v = math.clamp(loud / peak, 0, 1)
-		if win.Visible then
-			if not scrubbing then
-				showTime(t, len)
-			end
-			for c = 1, VIZ_COLS do
-				local wob = (math.sin(clock * 3.1 + c * 0.7) + math.sin(clock * 5.3 + c * 1.9)) * 0.25 + 0.5
-				local bell = 1 - math.abs((c - VIZ_COLS / 2) / (VIZ_COLS / 2)) * 0.35
-				local target = v * bell * (0.4 + 0.6 * wob)
-				local lv = levels[c]
-				lv = target > lv and target or math.max(target, lv - step * 2.2)
-				levels[c] = lv
-				local n = math.floor(lv * VIZ_ROWS + 0.35)
-				if n ~= lit[c] then
-					lit[c] = n
-					for r = 1, VIZ_ROWS do
-						vizDots[c][r].BackgroundTransparency = r <= n and 0.1 or 0.88
-					end
-				end
+		for _, ui in ipairs(uis) do
+			if ui.Alive and ui.Shown() then
+				ui:SetTime(t, len)
+				ui:Levels(v, step, clock)
 			end
 		end
 		view:Update(t + offset, len, v)
+		if s.Source == "Lyrics" and manual.length > 0 and t >= manual.length then
+			s:Pause()
+		end
 	end
 	local function startLoop()
 		if not conn then
@@ -5304,82 +6078,52 @@ function Tab:CreateMusicPlayer(s)
 		end
 	end
 	maid:Give(stopLoop)
-	local function quietViz()
-		for c = 1, VIZ_COLS do
-			levels[c] = 0
-			if lit[c] ~= 0 then
-				lit[c] = 0
-				for r = 1, VIZ_ROWS do
-					Anim.to(vizDots[c][r], { BackgroundTransparency = 0.88 }, 0.4)
-				end
-			end
-		end
-	end
 
-	local function setPlaying(on)
+	local function setPlaying(on, force)
+		on = on and true or false
+		local changed = s.Playing ~= on
+		if not changed and not force then
+			return
+		end
 		s.Playing = on
-		playB.Icon:Set(on and "pause" or "play")
-		Anim.to(coverScale, { Scale = on and 1 or 0.92 }, 0.5)
-		eyebrow.Text = on and "NOW PLAYING" or (s.Index > 0 and "PAUSED" or "NOT PLAYING")
-		eyebrow.TextColor3 = on and Theme.Accent or Theme.SubText
+		each("SetPlaying", on)
+		local label2 = s.Source == "Spotify" and "SPOTIFY" or (s.Source == "Lyrics" and "LYRICS" or (s.Source == "PC" and "THIS PC" or nil))
+		if on then
+			setEyebrow(label2 and (label2 .. " · PLAYING") or "NOW PLAYING")
+		else
+			setEyebrow(label2 and (label2 .. " · PAUSED") or (s.Index > 0 and "PAUSED" or "NOT PLAYING"))
+		end
 		view:SetPlaying(on)
 		if on then
-			startedAt = clock
+			if changed then
+				startedAt = clock
+			end
 			startLoop()
 		else
 			stopLoop()
-			quietViz()
+			each("Quiet")
+			local t, len = sample(0)
+			each("SetTime", t, len)
 		end
 	end
 
-	local loadToken = 0
-	local function load(i)
-		local n = #s.Tracks
-		if n == 0 then
-			return false
-		end
-		i = ((i - 1) % n) + 1
-		s.Index = i
-		local track = s.Tracks[i]
-		if type(track) ~= "table" then
-			track = { Id = track }
-			s.Tracks[i] = track
-		end
-		loadToken = loadToken + 1
-		local token = loadToken
-		virtual, vT = false, 0
-		sound:Stop()
-		sound.SoundId = soundUrl(track.Id or track.SoundId or track.Sound or "")
-		sound.TimePosition = 0
-		sound.PlaybackSpeed = tonumber(track.Speed) or 1
-		lastSec = -1
-		showTime(0, 0)
-		local trackName = track.Name or track.Title or "Untitled"
-		swapText(title, trackName)
-		swapText(artist, track.Artist or "")
-		counter.Text = string.format("%02d/%02d", i, n)
-		local image = track.Cover and resolveImage(track.Cover) or nil
-		coverImg.Image = image or ""
-		coverGlyph.Frame.Visible = image == nil
-		if not Anim.Reduce then
-			coverScale.Scale = 0.85
-		end
-		view:SetTrack(trackName, track.Artist)
-		local lyr = track.Lyrics
-		if lyr == nil and s.AutoLyrics then
-			lyr = "auto"
-		end
+	-- Lyrics for whatever is playing now.
+	local lyricToken = 0
+	local function useLyrics(lyr, meta, duration)
+		lyricToken = lyricToken + 1
+		local token = lyricToken
+		view:SetTrack(meta.Name, meta.Artist)
 		if lyr == true or lyr == "auto" then
-			if track._fetched then
-				view:SetLyrics(track._fetched)
+			if meta._fetched then
+				view:SetLyrics(meta._fetched)
 			else
 				view:SetStatus("Loading lyrics")
 				task.spawn(function()
-					local text = fetchLyrics(track)
-					if token ~= loadToken then
+					local text = fetchLyrics(meta, duration)
+					if token ~= lyricToken or not alive then
 						return
 					end
-					track._fetched = text
+					meta._fetched = text
 					if text then
 						view:SetLyrics(text)
 					else
@@ -5393,6 +6137,38 @@ function Tab:CreateMusicPlayer(s)
 			view:SetStatus(nil)
 		end
 		view:SetVisible(s.ShowLyrics)
+	end
+
+	-- Songs (Roblox audio ids / local files).
+	local function load(i)
+		local n = #s.Tracks
+		if n == 0 then
+			return false
+		end
+		i = ((i - 1) % n) + 1
+		s.Index = i
+		local track = s.Tracks[i]
+		if type(track) ~= "table" then
+			track = { Id = track }
+			s.Tracks[i] = track
+		end
+		virtual, vT = false, 0
+		sound:Stop()
+		sound.SoundId = soundUrl(track.Id or track.SoundId or track.Sound or "")
+		sound.TimePosition = 0
+		sound.PlaybackSpeed = tonumber(track.Speed) or 1
+		local trackName = track.Name or track.Title or "Untitled"
+		track.Name = trackName
+		setInfo({
+			Title = trackName, Artist = track.Artist or "", Counter = string.format("%02d/%02d", i, n),
+			Image = track.Cover and resolveImage(track.Cover) or nil,
+		}, true)
+		each("SetTime", 0, 0)
+		local lyr = track.Lyrics
+		if lyr == nil and s.AutoLyrics then
+			lyr = "auto"
+		end
+		useLyrics(lyr, track)
 		safeCall(s.Callback, track, i)
 		s.TrackChanged:Fire(track, i)
 		return true
@@ -5401,7 +6177,355 @@ function Tab:CreateMusicPlayer(s)
 		return s.Shuffle and math.random(math.max(1, #s.Tracks)) or 1
 	end
 
+	-- Spotify.
+	local polling = false
+	local function spotifyCall(method, path)
+		task.spawn(function()
+			local status, data = Spotify.Api(method, path)
+			if status == 403 then
+				local reason = type(data) == "table" and type(data.error) == "table" and data.error.reason
+				if reason == "PREMIUM_REQUIRED" or Spotify.Premium == nil then
+					if Spotify.Premium ~= false then
+						Spotify.Premium = false
+						Dotframe:Notify({ Title = "Spotify", Content = "Spotify refused the button. Its developer apps need Spotify Premium on the account that made the app.", Duration = 5 })
+						each("Paint")
+					end
+				end
+			elseif status == 404 then
+				Dotframe:Notify({ Title = "Spotify", Content = "No active device. Start playing something in Spotify first.", Duration = 4 })
+			elseif status >= 200 and status < 300 then
+				Spotify.Premium = true
+			end
+			task.wait(0.35)
+			if s._pollNow then
+				s._pollNow()
+			end
+		end)
+	end
+	local function onSpotifyTrack(item, artistText)
+		local meta = { Name = tostring(item.name or "?"), Artist = artistText }
+		local primaryArtist = string.match(artistText, "^([^,]+)") or artistText
+		setInfo({ Title = meta.Name, Artist = artistText, Counter = "", Image = nil }, true)
+		local images = (type(item.album) == "table" and item.album.images) or (type(item.images) == "table" and item.images) or {}
+		local pick = images[2] or images[1]
+		if type(pick) == "table" and pick.url then
+			local id = tostring(item.id)
+			task.spawn(function()
+				local image = remoteImage(pick.url, "spotify_" .. id)
+				if image and rs.id == item.id then
+					cur.Image = image
+					each("SetCover", image)
+				end
+			end)
+		end
+		useLyrics("auto", { Name = meta.Name, Artist = primaryArtist }, rs.duration)
+		s.TrackChanged:Fire({ Name = meta.Name, Artist = artistText, Spotify = item }, 0)
+		safeCall(s.Callback, { Name = meta.Name, Artist = artistText, Spotify = item }, 0)
+	end
+	local function pollOnce()
+		local status, data = Spotify.Api("GET", "/me/player")
+		if s.Source ~= "Spotify" or not alive then
+			return
+		end
+		if status == 200 and type(data) == "table" and type(data.item) == "table" then
+			local item = data.item
+			rs.progress = (tonumber(data.progress_ms) or 0) / 1000
+			rs.at = os.clock()
+			rs.duration = (tonumber(item.duration_ms) or 0) / 1000
+			rs.playing = data.is_playing == true
+			if item.id ~= rs.id then
+				rs.id = item.id
+				local names = {}
+				for _, a in ipairs(type(item.artists) == "table" and item.artists or {}) do
+					table.insert(names, tostring(a.name))
+				end
+				if #names == 0 and type(item.show) == "table" then
+					names[1] = tostring(item.show.name)
+				end
+				onSpotifyTrack(item, table.concat(names, ", "))
+			end
+			local shuffle = data.shuffle_state == true
+			local loop = data.repeat_state == "track" and "One" or (data.repeat_state == "context" and "All" or "Off")
+			if shuffle ~= s.Shuffle or loop ~= s.Loop then
+				s.Shuffle, s.Loop = shuffle, loop
+				each("Paint")
+			end
+			setPlaying(rs.playing)
+		elseif status == 204 or status == 200 then
+			rs.id, rs.playing, rs.progress, rs.duration = nil, false, 0, 0
+			setInfo({ Title = "Nothing playing", Artist = "Play a song in Spotify", Counter = "", Image = nil }, false)
+			view:SetStatus(nil)
+			setPlaying(false)
+		elseif status == 401 then
+			setInfo({ Title = "Spotify login needed", Artist = "Connect again in the Music tab", Counter = "", Image = nil }, false)
+			setPlaying(false)
+		end
+	end
+	local function startPolling()
+		if polling then
+			return
+		end
+		polling = true
+		task.spawn(function()
+			while polling and alive and s.Source == "Spotify" do
+				pollOnce()
+				local waitFor = s.Playing and 2 or 4
+				local waited = 0
+				local token = {}
+				s._pollToken = token
+				s._pollNow = function()
+					waited = waitFor
+				end
+				while waited < waitFor and polling and alive do
+					waited = waited + (task.wait(0.25) or 0.25)
+				end
+			end
+			polling = false
+		end)
+	end
+
+	-- This PC: reads what Windows is playing through the helper script
+	-- (Dotframe/NowPlaying/Start-NowPlaying.bat) and sends commands back.
+	pc = { seq = nil, seqAt = os.clock(), progress = 0, at = os.clock(), duration = 0, playing = false, track = nil, online = nil, rawPos = nil, rawAt = os.clock(), untimed = false, cmd = 0 }
+	local pcPolling = false
+	local function pcCommand(action, value)
+		pc.cmd = pc.cmd + 1
+		pcall(FS.write, PC_CMD, os.time() .. "-" .. pc.cmd .. " " .. action .. " " .. tostring(value or ""))
+		task.delay(0.6, function()
+			if s._pcPollNow then
+				s._pcPollNow()
+			end
+		end)
+	end
+	local function pcRead()
+		local ok, text = pcall(function()
+			return FS.isfile(PC_FILE) and FS.read(PC_FILE)
+		end)
+		if not ok or type(text) ~= "string" or text == "" then
+			return nil
+		end
+		local okJson, data = pcall(function()
+			return HttpService:JSONDecode(text)
+		end)
+		return okJson and type(data) == "table" and data or nil
+	end
+	local function onPcTrack(data)
+		local name, artist = cleanSongName(data.title, data.artist, data.app)
+		setInfo({ Title = name, Artist = artist, Counter = "", Image = nil }, true)
+		if type(data.cover) == "string" and data.cover ~= "" and getAsset then
+			local okAsset, image = pcall(getAsset, PC_DIR .. "/" .. data.cover)
+			if okAsset and image then
+				cur.Image = image
+				each("SetCover", image)
+			end
+		end
+		useLyrics("auto", { Name = name, Artist = artist }, pc.duration)
+		local info = { Name = name, Artist = artist, App = data.app }
+		s.TrackChanged:Fire(info, 0)
+		safeCall(s.Callback, info, 0)
+	end
+	local function pcPollOnce()
+		local data = pcRead()
+		local now = os.clock()
+		if data and data.seq ~= pc.seq then
+			pc.seq, pc.seqAt = data.seq, now
+		end
+		local online = data ~= nil and (now - pc.seqAt) < 3
+		if online ~= pc.online then
+			pc.online = online
+			each("Paint")
+			if not online then
+				pc.track = nil
+				setInfo({ Title = "Waiting for your PC", Artist = "Run Start-NowPlaying.bat", Counter = "", Image = nil }, true)
+				view:SetStatus(nil)
+				setPlaying(false)
+			end
+		end
+		if not online then
+			return
+		end
+		if data.status == "None" or tostring(data.title or "") == "" then
+			if pc.track ~= "" then
+				pc.track = ""
+				setInfo({ Title = "Nothing playing", Artist = "Play something on your PC", Counter = "", Image = nil }, true)
+				view:SetStatus(nil)
+			end
+			pc.playing = false
+			setPlaying(false)
+			return
+		end
+		-- How old the file is (the helper stamps it), so the time stays exact.
+		local age = 0
+		if data.written and DateTime ~= nil then
+			local okNow, ms = pcall(function()
+				return DateTime.now().UnixTimestampMillis
+			end)
+			if okNow and type(ms) == "number" then
+				age = math.clamp((ms - data.written) / 1000, 0, 2)
+			end
+		end
+		local playing = data.status == "Playing"
+		local raw = tonumber(data.position) or 0
+		local pos = raw + (playing and age or 0)
+		pc.duration = tonumber(data.duration) or 0
+		-- Some apps (often browsers) never report the position: keep our own clock then.
+		if raw ~= pc.rawPos then
+			pc.rawPos, pc.rawAt = raw, now
+		end
+		if data.track ~= pc.track then
+			pc.track = data.track
+			pc.untimed = false
+			pc.progress, pc.at = pos, now
+			pc.playing = playing
+			onPcTrack(data)
+		else
+			if playing and now - pc.rawAt > 3 then
+				pc.untimed = true
+			elseif now - pc.rawAt < 1 then
+				pc.untimed = false
+			end
+			local predicted = pc.progress + (pc.playing and (now - pc.at) or 0)
+			if pc.untimed or pc.duration <= 0 then
+				if playing ~= pc.playing then
+					pc.progress, pc.at = predicted, now
+				end
+			elseif math.abs(predicted - pos) > 0.4 or playing ~= pc.playing then
+				pc.progress, pc.at = pos, now
+			end
+			pc.playing = playing
+		end
+		local shuffle = data.shuffle == true
+		local loop = data["repeat"] == "track" and "One" or (data["repeat"] == "list" and "All" or "Off")
+		if shuffle ~= s.Shuffle or loop ~= s.Loop then
+			s.Shuffle, s.Loop = shuffle, loop
+			each("Paint")
+		end
+		setPlaying(playing)
+	end
+	local function startPcPolling()
+		if pcPolling then
+			return
+		end
+		pcPolling = true
+		task.spawn(function()
+			while pcPolling and alive and s.Source == "PC" do
+				pcPollOnce()
+				local waited = 0
+				s._pcPollNow = function()
+					waited = 1
+				end
+				while waited < 0.5 and pcPolling and alive do
+					waited = waited + (task.wait(0.1) or 0.1)
+				end
+			end
+			pcPolling = false
+		end)
+	end
+
+	-- Sources: "Songs", "Spotify", "PC" or "Lyrics" (a lyrics-only timer).
+	function s:SetSource(source)
+		source = (source == "Spotify" or source == "Lyrics" or source == "PC") and source or "Songs"
+		if source == "Spotify" and not Spotify.IsConnected() then
+			Spotify.Load()
+			if not Spotify.IsConnected() then
+				Dotframe:Notify({ Title = "Spotify", Content = "Connect your Spotify account first (Music tab > Spotify).", Duration = 4 })
+				return false
+			end
+		end
+		if source == "PC" and not Dotframe:HasFileSystem() then
+			Dotframe:Notify({ Title = "This PC", Content = "Your executor has no file functions, so it can't talk to the helper.", Duration = 4 })
+			return false
+		end
+		if source == s.Source then
+			return true
+		end
+		if s.Source == "Songs" then
+			sound:Pause()
+		end
+		polling = false
+		pcPolling = false
+		setPlaying(false)
+		s.Source = source
+		rs.id = nil
+		pc.track, pc.online, pc.seq = nil, nil, nil
+		if source == "PC" then
+			local hasHelper = pcall(function()
+				assert(FS.isfile(PC_DIR .. "/DotframeNowPlaying.ps1") or FS.isfile(PC_DIR .. "/DotframeNowPlaying.ps1.txt"))
+			end)
+			if not hasHelper then
+				installHelper()
+			end
+			setInfo({ Title = "Waiting for your PC", Artist = "Run Start-NowPlaying.bat", Counter = "", Image = nil }, true)
+			startPcPolling()
+		elseif source == "Spotify" then
+			setInfo({ Title = "Connecting", Artist = "Spotify", Counter = "", Image = nil }, true)
+			startPolling()
+		elseif source == "Songs" then
+			if s.Index > 0 then
+				local track = s.Tracks[s.Index]
+				load(s.Index)
+				if track then
+					sound.TimePosition = 0
+				end
+			else
+				setInfo({ Title = #s.Tracks > 0 and "Press play" or "No songs", Artist = s.Name, Counter = "", Image = nil }, true)
+				view:SetStatus(nil)
+				view:SetVisible(false)
+			end
+		else
+			setInfo({ Title = "Lyrics only", Artist = "Find lyrics in the Music tab", Counter = "", Image = nil }, true)
+		end
+		setPlaying(s.Playing, true)
+		each("Paint")
+		s.SourceChanged:Fire(source)
+		return true
+	end
+
+	-- Shows lyrics on a timer that starts now (for SoundCloud, YouTube, any app).
+	function s:ShowLyrics(text, meta)
+		meta = meta or {}
+		s:SetSource("Lyrics")
+		local lines = parseLyrics(text)
+		local last = #lines > 0 and lines[#lines].Time or 0
+		manual.length = tonumber(meta.Duration) or (last and last + 8 or 0)
+		manual.start = os.clock()
+		manual.pausedAt = 0
+		setInfo({ Title = meta.Name or "Lyrics", Artist = meta.Artist or "", Counter = "", Image = nil }, true)
+		view:SetTrack(meta.Name or "Lyrics", meta.Artist)
+		view:SetLyrics(text)
+		view:SetVisible(s.ShowLyrics)
+		setPlaying(true)
+	end
+	function s:NudgeLyrics(seconds)
+		offset = offset + (tonumber(seconds) or 0)
+		s.LyricsOffset = offset
+		return offset
+	end
+	function s:SetLyricsOffset(seconds)
+		offset = tonumber(seconds) or 0
+		s.LyricsOffset = offset
+	end
+
 	function s:Play(i)
+		if s.Source == "PC" then
+			pc.progress, pc.at, pc.playing = pc.progress, os.clock(), true
+			setPlaying(true)
+			pcCommand("play")
+			return
+		end
+		if s.Source == "Spotify" then
+			rs.playing = true
+			rs.at = os.clock()
+			setPlaying(true)
+			spotifyCall("PUT", "/me/player/play")
+			return
+		elseif s.Source == "Lyrics" then
+			if not s.Playing then
+				manual.start = os.clock() - manual.pausedAt
+				setPlaying(true)
+			end
+			return
+		end
 		if i ~= nil or s.Index == 0 then
 			if not load(i or firstIndex()) then
 				return
@@ -5413,10 +6537,30 @@ function Tab:CreateMusicPlayer(s)
 		setPlaying(true)
 	end
 	function s:Pause()
-		if s.Playing then
-			sound:Pause()
-			setPlaying(false)
+		if not s.Playing then
+			return
 		end
+		if s.Source == "PC" then
+			pc.progress = pc.progress + (os.clock() - pc.at)
+			pc.at, pc.playing = os.clock(), false
+			setPlaying(false)
+			pcCommand("pause")
+			return
+		end
+		if s.Source == "Spotify" then
+			rs.progress = rs.progress + (os.clock() - rs.at)
+			rs.at = os.clock()
+			rs.playing = false
+			setPlaying(false)
+			spotifyCall("PUT", "/me/player/pause")
+			return
+		elseif s.Source == "Lyrics" then
+			manual.pausedAt = os.clock() - manual.start
+			setPlaying(false)
+			return
+		end
+		sound:Pause()
+		setPlaying(false)
 	end
 	function s:Toggle()
 		if s.Playing then
@@ -5426,11 +6570,23 @@ function Tab:CreateMusicPlayer(s)
 		end
 	end
 	function s:Stop()
-		sound:Stop()
+		if s.Source == "Songs" then
+			sound:Stop()
+		end
 		setPlaying(false)
-		showTime(0, sound.TimeLength or 0)
+		each("SetTime", 0, act.length())
 	end
 	function s:Next(auto)
+		if s.Source == "PC" then
+			pcCommand("next")
+			return
+		end
+		if s.Source == "Spotify" then
+			spotifyCall("POST", "/me/player/next")
+			return
+		elseif s.Source == "Lyrics" then
+			return
+		end
 		local n = #s.Tracks
 		if n == 0 then
 			return
@@ -5453,190 +6609,278 @@ function Tab:CreateMusicPlayer(s)
 		s:Play(i)
 	end
 	function s:Previous()
-		if (sound.TimePosition or 0) > 3 or #s.Tracks <= 1 then
+		if s.Source == "PC" then
+			pcCommand("previous")
+			return
+		end
+		if s.Source == "Spotify" then
+			spotifyCall("POST", "/me/player/previous")
+			return
+		elseif s.Source == "Lyrics" then
+			s:Seek(0)
+			return
+		end
+		if (sound.TimePosition or 0) > 3 or #s.Tracks <= 1 or virtual and vT > 3 then
 			s:Seek(0)
 		else
 			s:Play(s.Index - 1 < 1 and #s.Tracks or s.Index - 1)
 		end
 	end
 	function s:Seek(seconds)
-		local len = sound.TimeLength or 0
 		seconds = math.max(0, tonumber(seconds) or 0)
+		local len = act.length()
 		if len > 0 then
 			seconds = math.min(seconds, len - 0.05)
 		end
-		if virtual then
-			len = vLen
-			seconds = math.min(seconds, vLen)
-			vT = seconds
+		if s.Source == "PC" then
+			pc.progress, pc.at = seconds, os.clock()
+			pcCommand("seek", string.format("%.2f", seconds))
+		elseif s.Source == "Spotify" then
+			rs.progress, rs.at = seconds, os.clock()
+			spotifyCall("PUT", "/me/player/seek?position_ms=" .. math.floor(seconds * 1000))
+		elseif s.Source == "Lyrics" then
+			manual.start = os.clock() - seconds
+			manual.pausedAt = seconds
+		else
+			if virtual then
+				vT = seconds
+			end
+			sound.TimePosition = seconds
 		end
-		sound.TimePosition = seconds
-		showTime(seconds, len)
+		each("SetTime", seconds, len)
 		view:Update(seconds + offset, len, 0)
 	end
+	local volumeQueued = false
 	function s:SetVolume(v)
 		s.CurrentValue = math.clamp(tonumber(v) or 0, 0, 1)
 		sound.Volume = s.CurrentValue
-		Anim.to(volFill, { Size = UDim2.fromScale(s.CurrentValue, 1) }, 0.15)
-		volB.Icon:Set(s.CurrentValue > 0 and "volume" or "mute")
+		each("Paint")
 		s._changed:Fire(s.CurrentValue)
 		queueSave()
+		if s.Source == "Spotify" and not volumeQueued and not Config.Loading then
+			volumeQueued = true
+			task.delay(0.4, function()
+				volumeQueued = false
+				spotifyCall("PUT", "/me/player/volume?volume_percent=" .. math.floor(s.CurrentValue * 100 + 0.5))
+			end)
+		end
 	end
 	s.Set = s.SetVolume
 	function s:SetShuffle(on)
 		s.Shuffle = on and true or false
-		paintAll()
+		each("Paint")
+		if s.Source == "Spotify" then
+			spotifyCall("PUT", "/me/player/shuffle?state=" .. tostring(s.Shuffle))
+		elseif s.Source == "PC" then
+			pcCommand("shuffle", tostring(s.Shuffle))
+		end
 	end
 	function s:SetLoop(mode)
 		s.Loop = (mode == "One" or mode == "Off") and mode or "All"
 		sound.Looped = s.Loop == "One"
-		loopB.Icon:Set(s.Loop == "One" and "repeatOne" or "repeat")
-		paintAll()
+		each("Paint")
+		if s.Source == "Spotify" then
+			spotifyCall("PUT", "/me/player/repeat?state=" .. (s.Loop == "One" and "track" or (s.Loop == "All" and "context" or "off")))
+		elseif s.Source == "PC" then
+			pcCommand("repeat", s.Loop == "One" and "track" or (s.Loop == "All" and "list" or "none"))
+		end
 	end
 	function s:SetLyricsVisible(on)
 		s.ShowLyrics = on and true or false
-		view:SetVisible(s.ShowLyrics and s.Index > 0)
-		paintAll()
+		view:SetVisible(s.ShowLyrics and (s.Index > 0 or s.Source ~= "Songs"))
+		each("Paint")
 	end
 	function s:SetLyrics(text, index)
 		local track = s.Tracks[index or s.Index]
 		if track then
 			track.Lyrics = text
-			if (index or s.Index) == s.Index then
+			if (index or s.Index) == s.Index and s.Source == "Songs" then
 				view:SetLyrics(text)
 			end
 		end
 	end
 	function s:AddTrack(track)
 		table.insert(s.Tracks, track)
-		counter.Text = s.Index > 0 and string.format("%02d/%02d", s.Index, #s.Tracks) or ""
-		if s.Index == 0 then
-			swapText(title, "Press play")
+		if s.Source == "Songs" then
+			if s.Index > 0 then
+				setInfo({ Counter = string.format("%02d/%02d", s.Index, #s.Tracks) }, false)
+			else
+				setInfo({ Title = "Press play" }, true)
+			end
 		end
 		return #s.Tracks
 	end
 	function s:SetTracks(list)
-		s:Stop()
+		if s.Source == "Songs" then
+			s:Stop()
+		end
 		s.Tracks = list or {}
 		s.Index = 0
-		counter.Text = ""
-		swapText(title, #s.Tracks > 0 and "Press play" or "No songs")
-		swapText(artist, s.Name)
-		view:SetVisible(false)
+		if s.Source == "Songs" then
+			setInfo({ Title = #s.Tracks > 0 and "Press play" or "No songs", Artist = s.Name, Counter = "", Image = nil }, true)
+			view:SetVisible(false)
+		end
 	end
 	function s:GetTrack()
 		return s.Tracks[s.Index], s.Index
 	end
 	function s:GetTime()
-		if virtual then
-			return vT, vLen
-		end
-		return sound.TimePosition or 0, sound.TimeLength or 0
+		local t, len = sample(0)
+		return t, len
 	end
 	s.Sound = sound
 	s._view = view
 
-	-- Buttons.
-	local function tap(entry, fn)
-		maid:Give(entry.Button.Activated:Connect(function()
-			press(entry.Button)
-			fn()
-		end))
-	end
-	tap(playB, function()
+	function act.toggle()
 		s:Toggle()
-	end)
-	tap(nextB, function()
+	end
+	function act.next()
 		s:Next()
-	end)
-	tap(prevB, function()
+	end
+	function act.prev()
 		s:Previous()
-	end)
-	tap(shuffleB, function()
+	end
+	function act.shuffle()
 		s:SetShuffle(not s.Shuffle)
-	end)
-	tap(loopB, function()
+	end
+	function act.loop()
 		s:SetLoop(s.Loop == "All" and "One" or (s.Loop == "One" and "Off" or "All"))
-	end)
-	tap(lyricsB, function()
+	end
+	function act.lyrics()
 		s:SetLyricsVisible(not s.ShowLyrics)
-	end)
+	end
 	local lastVolume = s.CurrentValue > 0 and s.CurrentValue or 0.5
-	tap(volB, function()
+	function act.mute()
 		if s.CurrentValue > 0 then
 			lastVolume = s.CurrentValue
 			s:SetVolume(0)
 		else
 			s:SetVolume(lastVolume)
 		end
+	end
+	function act.volume(p)
+		s:SetVolume(p)
+	end
+	function act.seek(seconds)
+		s:Seek(seconds)
+	end
+	function act.cover(ui)
+		if ui.Compact then
+			ui:SetExpanded(not ui.Expanded, true)
+			if s._widgetState then
+				s._widgetState.CurrentValue = ui.Expanded
+				queueSave()
+			end
+		end
+	end
+
+	local function addUI(ui, shown)
+		ui.Shown = shown
+		table.insert(uis, ui)
+		ui:Paint()
+		ui:SetInfo(cur, false)
+		ui:SetEyebrow(cur.Eyebrow)
+		ui:SetPlaying(s.Playing)
+		local t, len = sample(0)
+		ui:SetTime(t, len)
+	end
+
+	-- The card in the tab.
+	local row = self:_row(PLAYER_LAYOUTS.card.height, "MusicPlayer")
+	row.ClipsDescendants = true
+	local card = buildPlayerUI(row, PLAYER_LAYOUTS.card, s, act, maid, false)
+	addUI(card, function()
+		return win.Visible and win._current == root
+	end)
+	paint(function()
+		each("Paint")
 	end)
 
-	-- Dragging the progress and volume bars.
-	local function scrub(hit, target, onMove, onEnd)
-		local dragging = false
-		local function at(x)
-			local a, w = target.AbsolutePosition.X, target.AbsoluteSize.X
-			return w > 0 and math.clamp((x - a) / w, 0, 1) or 0
+	-- The floating widget: Music:ShowWidget(), Music:HideWidget(), Music:Pin().
+	function s:ShowWidget(opts)
+		opts = opts or {}
+		if s._widget and s._widget.Alive then
+			s._widget:SetVisible(true)
+			return s._widget
 		end
-		maid:Give(hit.InputBegan:Connect(function(input)
-			if isPress(input) then
-				dragging = true
-				onMove(at(input.Position.X))
-			end
-		end))
-		maid:Give(UserInputService.InputChanged:Connect(function(input)
-			if dragging and isMove(input) then
-				onMove(at(input.Position.X))
-			end
-		end))
-		maid:Give(UserInputService.InputEnded:Connect(function(input)
-			if dragging and isPress(input) then
-				dragging = false
-				if onEnd then
-					onEnd()
+		local L = PLAYER_LAYOUTS.widget
+		local w = Dotframe:CreateWidget({
+			Type = "Custom", Name = opts.Name or s.Name, Width = 320, Position = opts.Position,
+			Flag = opts.Flag or (s.Flag and (s.Flag .. "_Widget")) or "Dotframe_MusicWidgetPos",
+		})
+		local holder = create("Frame", {
+			Name = "Player", Size = UDim2.new(1, 0, 0, L.collapsed), BackgroundTransparency = 1, ClipsDescendants = true,
+			Parent = w.Container,
+		})
+		local ui = buildPlayerUI(holder, L, s, act, w._maid, true)
+		local expanded = opts.Expanded
+		if expanded == nil and s._widgetState then
+			expanded = s._widgetState.CurrentValue
+		end
+		ui:SetExpanded(expanded == true, false)
+		addUI(ui, function()
+			return w.Alive and w.Visible
+		end)
+		local baseDestroy = w.Destroy
+		function w:Destroy()
+			ui.Alive = false
+			for i, u in ipairs(uis) do
+				if u == ui then
+					table.remove(uis, i)
+					break
 				end
 			end
-		end))
+			baseDestroy(w)
+		end
+		w.Player = ui
+		s._widget = w
+		return w
 	end
-	scrub(barHit, bar, function(p)
-		local len = virtual and vLen or (sound.TimeLength or 0)
-		scrubbing = p * len
-		showTime(scrubbing, len)
-		Anim.to(knob, { Size = UDim2.fromOffset(12, 12) }, 0.15)
-	end, function()
-		if scrubbing then
-			s:Seek(scrubbing)
+	function s:HideWidget()
+		if s._widget then
+			s._widget:Destroy()
+			s._widget = nil
 		end
-		scrubbing = nil
-		Anim.to(knob, { Size = UDim2.fromOffset(0, 0) }, 0.2)
-	end)
-	maid:Give(barHit.MouseEnter:Connect(function()
-		Anim.to(knob, { Size = UDim2.fromOffset(10, 10) }, 0.15)
-		Anim.to(bar, { Size = UDim2.new(1, 0, 0, 6) }, 0.15)
-	end))
-	maid:Give(barHit.MouseLeave:Connect(function()
-		if not scrubbing then
-			Anim.to(knob, { Size = UDim2.fromOffset(0, 0) }, 0.2)
+	end
+	function s:Pin(opts)
+		return s:ShowWidget(opts)
+	end
+	-- Remembers whether the widget was unfolded.
+	s._widgetState = { Type = "WidgetState", CurrentValue = false }
+	function s._widgetState:Set(value)
+		s._widgetState.CurrentValue = value == true
+		if s._widget and s._widget.Player then
+			s._widget.Player:SetExpanded(value == true, false)
 		end
-		Anim.to(bar, { Size = UDim2.new(1, 0, 0, 4) }, 0.2)
-	end))
-	scrub(volHit, volBar, function(p)
-		s:SetVolume(p)
-	end)
+	end
+	Dotframe.Flags[(s.Flag or "Dotframe_Music") .. "_WidgetOpen"] = s._widgetState
+
 	maid:Give(sound.Ended:Connect(function()
-		s:Next(true)
+		if s.Source == "Songs" then
+			s:Next(true)
+		end
 	end))
 
 	self:_hover(row)
-	self:_register(s, row, s.Name .. " music player lyrics")
+	self:_register(s, row, s.Name .. " music player lyrics spotify")
 	local baseDestroy = s.Destroy
 	s.Destroy = function()
+		alive = false
+		polling = false
+		pcPolling = false
 		stopLoop()
+		s:HideWidget()
 		sound:Destroy()
 		view:Destroy()
 		baseDestroy()
 	end
-	if s.Autoplay and #s.Tracks > 0 then
+	if type(s.Spotify) == "table" and s.Spotify.RefreshToken then
+		Spotify.ClientId, Spotify.ClientSecret, Spotify.RefreshToken = s.Spotify.ClientId, s.Spotify.ClientSecret, s.Spotify.RefreshToken
+	end
+	if s.Widget then
+		s:ShowWidget(type(s.Widget) == "table" and s.Widget or nil)
+	end
+	if s.Source == "Songs" and s.Autoplay and #s.Tracks > 0 then
 		task.delay(0.6, function()
 			s:Play()
 		end)
@@ -5799,6 +7043,40 @@ function Dotframe:CreateWidget(s)
 	assert(Window, "[Dotframe] Create a window before widgets.")
 	s = s or {}
 	local kind = s.Type or "Custom"
+	-- Several quick toggles become separate bubbles on touch screens (or with
+	-- Separate = true), so each one can be placed on its own.
+	local elements = s.Elements or {}
+	if kind == "QuickToggles" and #elements > 1 and s.Separate ~= false and (s.Separate or UserInputService.TouchEnabled) then
+		local group = { Type = kind, Widgets = {}, Alive = true, Visible = true }
+		for i, el in ipairs(elements) do
+			local pos = s.Position
+			if pos then
+				pos = UDim2.new(pos.X.Scale, pos.X.Offset + (i - 1) * 66, pos.Y.Scale, pos.Y.Offset)
+			end
+			table.insert(group.Widgets, Dotframe:CreateWidget({
+				Type = kind, Elements = { el }, Position = pos, Draggable = s.Draggable, Separate = false,
+				Flag = s.Flag and (s.Flag .. "_" .. i) or nil, Name = el.Name,
+			}))
+		end
+		function group:SetVisible(v)
+			group.Visible = v and true or false
+			for _, w in ipairs(group.Widgets) do
+				w:SetVisible(v)
+			end
+		end
+		function group:Lock(locked)
+			for _, w in ipairs(group.Widgets) do
+				w:Lock(locked)
+			end
+		end
+		function group:Destroy()
+			group.Alive = false
+			for _, w in ipairs(group.Widgets) do
+				w:Destroy()
+			end
+		end
+		return group
+	end
 	local w = setmetatable({ Type = kind, Settings = s, Locked = s.Draggable == false, Alive = true, Visible = true, _maid = Maid.new() }, WidgetClass)
 	table.insert(Widgets, w)
 
@@ -6079,11 +7357,15 @@ function Dotframe:CreateMobileButton(opts)
 		local _, byKey = mobileTargets()
 		el = byKey[el] and byKey[el].Element
 	end
-	local self = setmetatable({ Element = el, Options = opts, Alive = true }, MobileButton)
+	local self = setmetatable({
+		Element = el, Options = opts, Alive = true,
+		Size = tonumber(opts.Size) or Mobile.Size, Opacity = tonumber(opts.Opacity) or Mobile.Opacity,
+		Locked = opts.Locked == true, Hidden = opts.Hidden == true,
+	}, MobileButton)
 	local text = opts.Name or (el and el.Name) or "BTN"
 	self.Label = text
 
-	local size = Mobile.Size
+	local size = self.Size
 	local pos = opts.Position
 	if type(pos) == "table" and pos.X and type(pos.X) == "number" then
 		pos = UDim2.fromScale(pos.X, pos.Y)
@@ -6091,7 +7373,7 @@ function Dotframe:CreateMobileButton(opts)
 	local btn = create("TextButton", {
 		Name = "MobileButton", Size = UDim2.fromOffset(size, size), AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = pos or UDim2.fromScale(0.85, 0.6), Text = "", AutoButtonColor = false, BorderSizePixel = 0,
-		Visible = Mobile.Visible, ZIndex = 20, Parent = win._widgetGui,
+		Visible = Mobile.Visible and not self.Hidden, ZIndex = 20, Parent = win._widgetGui,
 	})
 	round(btn)
 	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1.5, Parent = btn })
@@ -6125,17 +7407,18 @@ function Dotframe:CreateMobileButton(opts)
 		end
 		local on = el and el.Type == "Toggle" and el.CurrentValue
 		local active = on or pressed
+		local editing = Mobile.Editing or self.Editing
 		btn.BackgroundColor3 = active and Theme.Accent or Theme.Island
-		btn.BackgroundTransparency = active and 0.05 or Mobile.Opacity
-		stroke.Color = Mobile.Editing and Theme.Accent or Color3.new(1, 1, 1)
-		stroke.Transparency = Mobile.Editing and 0 or 0.8
+		btn.BackgroundTransparency = active and 0.05 or self.Opacity
+		stroke.Color = editing and (self.Locked and Theme.SubText or Theme.Accent) or Color3.new(1, 1, 1)
+		stroke.Transparency = editing and 0 or 0.8
 		labelL.TextColor3 = Color3.new(1, 1, 1)
 		if image then
 			image.ImageColor3 = Color3.new(1, 1, 1)
 		end
 		badge.BackgroundColor3 = Theme.Accent
 		badge.TextColor3 = Color3.new(1, 1, 1)
-		badge.Visible = Mobile.Editing and opts.Saved == true
+		badge.Visible = (Mobile.Editing or self.Editing == true) and opts.Saved == true
 	end
 	paint(self._paint)
 	if el and el._changed then
@@ -6173,7 +7456,7 @@ function Dotframe:CreateMobileButton(opts)
 
 	local maid = win._maid
 	maid:Give(btn.InputBegan:Connect(function(input)
-		if not isPress(input) or Mobile.Editing then
+		if not isPress(input) or Mobile.Editing or self.Editing then
 			return
 		end
 		pressed = true
@@ -6194,7 +7477,7 @@ function Dotframe:CreateMobileButton(opts)
 	attachDrag(btn, btn, {
 		Maid = maid, Keep = 24,
 		CanStart = function()
-			return Mobile.Editing
+			return (Mobile.Editing or self.Editing) and not self.Locked
 		end,
 		OnEnd = function()
 			local view = win._widgetGui.AbsoluteSize
@@ -6225,8 +7508,70 @@ function MobileButton:SetLabel(text)
 end
 
 function MobileButton:_resize()
-	self.Button.Size = UDim2.fromOffset(Mobile.Size, Mobile.Size)
+	self.Button.Size = UDim2.fromOffset(self.Size, self.Size)
 	self._paint()
+end
+
+-- Each button keeps its own size, opacity, lock and visibility.
+function MobileButton:SetSize(px)
+	self.Size = math.clamp(tonumber(px) or self.Size, 32, 140)
+	Anim.to(self.Button, { Size = UDim2.fromOffset(self.Size, self.Size) }, 0.2)
+end
+function MobileButton:SetOpacity(transparency)
+	self.Opacity = math.clamp(tonumber(transparency) or self.Opacity, 0, 0.95)
+	self._paint()
+end
+function MobileButton:SetLocked(locked)
+	self.Locked = locked and true or false
+	if self._wiggle and self.Locked then
+		self._wiggle:Cancel()
+		self._wiggle = nil
+		self.Button.Rotation = 0
+	end
+	self._paint()
+end
+function MobileButton:SetHidden(hidden)
+	self.Hidden = hidden and true or false
+	self.Button.Visible = (Mobile.Visible and not self.Hidden) or Mobile.Editing or self.Editing == true
+end
+function MobileButton:_setWiggle(on)
+	if on and not self.Locked then
+		if not self._wiggle then
+			self.Button.Rotation = -4
+			self._wiggle = Anim.loop(self.Button, { Rotation = 4 }, 0.18)
+		end
+	else
+		if self._wiggle then
+			self._wiggle:Cancel()
+			self._wiggle = nil
+		end
+		self.Button.Rotation = 0
+	end
+end
+-- Moves just this button: the others keep working.
+function MobileButton:Edit(on)
+	on = on and true or false
+	if on then
+		for _, b in ipairs(Mobile.Buttons) do
+			if b ~= self and b.Editing then
+				b:Edit(false)
+			end
+		end
+	end
+	self.Editing = on
+	self:_setWiggle(on)
+	self.Button.Visible = on or (Mobile.Visible and not self.Hidden)
+	self._paint()
+	if on then
+		Mobile.ShowDone("DRAG " .. string.upper(self.Label) .. " · TAP TO FINISH", function()
+			self:Edit(false)
+		end)
+	else
+		Mobile.ShowDone(nil)
+		if self.Options.Saved then
+			Mobile.Save()
+		end
+	end
 end
 
 function MobileButton:Destroy()
@@ -6247,7 +7592,7 @@ end
 local function repaintMobile()
 	for _, b in ipairs(Mobile.Buttons) do
 		b:_resize()
-		b.Button.Visible = Mobile.Visible or Mobile.Editing
+		b.Button.Visible = (Mobile.Visible and not b.Hidden) or Mobile.Editing or b.Editing == true
 	end
 end
 
@@ -6259,7 +7604,10 @@ function Mobile.Save()
 	for _, b in ipairs(Mobile.Buttons) do
 		if b.Options.Saved then
 			local p = b.Button.Position
-			table.insert(list, { Target = b.Options.Key, Label = b.Label, X = p.X.Scale, Y = p.Y.Scale })
+			table.insert(list, {
+				Target = b.Options.Key, Label = b.Label, X = p.X.Scale, Y = p.Y.Scale,
+				Size = b.Size, Opacity = b.Opacity, Locked = b.Locked or nil, Hidden = b.Hidden or nil,
+			})
 		end
 	end
 	MobileStore.CurrentValue = list
@@ -6279,62 +7627,298 @@ function MobileStore:Set(list)
 			Dotframe:CreateMobileButton({
 				Target = target.Element, Key = item.Target, Name = item.Label, Saved = true,
 				Position = UDim2.fromScale(tonumber(item.X) or 0.85, tonumber(item.Y) or 0.6),
+				Size = tonumber(item.Size), Opacity = tonumber(item.Opacity), Locked = item.Locked == true, Hidden = item.Hidden == true,
 			})
 		end
 	end
 	MobileStore.CurrentValue = type(list) == "table" and list or {}
 end
 
+-- The "Done" pill shown while buttons are being moved.
+local doneCallback
+function Mobile.ShowDone(text, onDone)
+	local win = Window
+	if not win then
+		return
+	end
+	if text then
+		doneCallback = onDone
+		if not win._donePill then
+			local pill = create("TextButton", {
+				Name = "DoneEditing", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 12),
+				Size = UDim2.fromOffset(240, 40), Text = "", FontFace = FONT_MONO_BOLD, TextSize = 12,
+				AutoButtonColor = false, BorderSizePixel = 0, Visible = false, ZIndex = 30, Parent = win._widgetGui,
+			})
+			round(pill)
+			padding(pill, 0, 16, 0, 16)
+			themed(pill, { BackgroundColor3 = "Accent" })
+			pill.TextColor3 = Color3.new(1, 1, 1)
+			win._donePill = win._maid:Give(pill)
+			win._maid:Give(pill.Activated:Connect(function()
+				if doneCallback then
+					doneCallback()
+				end
+			end))
+		end
+		local pill = win._donePill
+		if not pill.Visible then
+			win._editWasVisible = win.Visible
+			win:SetVisibility(false)
+			pill.Visible = true
+			local sc = pill:FindFirstChild("PressScale") or create("UIScale", { Name = "PressScale", Parent = pill })
+			sc.Scale = 0.8
+			Anim.to(sc, { Scale = 1 }, 0.3)
+		end
+		pill.Text = text
+		pill.Size = UDim2.fromOffset(math.max(200, #text * 8 + 40), 40)
+	elseif win._donePill and win._donePill.Visible then
+		doneCallback = nil
+		win._donePill.Visible = false
+		if win._editWasVisible then
+			win:SetVisibility(true)
+		end
+	end
+end
+
 function Dotframe:SetMobileEditing(on)
+	for _, b in ipairs(Mobile.Buttons) do
+		if b.Editing then
+			b.Editing = false
+		end
+	end
 	Mobile.Editing = on and true or false
 	for _, b in ipairs(Mobile.Buttons) do
-		local btn = b.Button
-		if Mobile.Editing then
-			b._wiggle = Anim.loop(btn, { Rotation = 4 }, 0.18)
-			btn.Rotation = -4
-		else
-			if b._wiggle then
-				b._wiggle:Cancel()
-			end
-			btn.Rotation = 0
-		end
+		b:_setWiggle(Mobile.Editing)
 	end
 	repaintMobile()
 	local win = Window
 	if not win then
 		return
 	end
-	-- While editing, the menu steps aside and a Done pill appears.
 	if Mobile.Editing then
-		win._editWasVisible = win.Visible
-		win:SetVisibility(false)
-		if not win._donePill then
-			local pill = create("TextButton", {
-				Name = "DoneEditing", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 12),
-				Size = UDim2.fromOffset(220, 40), Text = "DRAG BUTTONS · TAP TO FINISH", FontFace = FONT_MONO_BOLD, TextSize = 12,
-				AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 30, Parent = win._widgetGui,
-			})
-			round(pill)
-			themed(pill, { BackgroundColor3 = "Accent" })
-			pill.TextColor3 = Color3.new(1, 1, 1)
-			win._donePill = win._maid:Give(pill)
-			win._maid:Give(pill.Activated:Connect(function()
-				Dotframe:SetMobileEditing(false)
-			end))
-		end
-		win._donePill.Visible = true
+		Mobile.ShowDone("DRAG BUTTONS · TAP TO FINISH", function()
+			Dotframe:SetMobileEditing(false)
+		end)
 	else
-		if win._donePill then
-			win._donePill.Visible = false
-		end
-		if win._editWasVisible then
-			win:SetVisibility(true)
-		end
+		Mobile.ShowDone(nil)
+		Mobile.Save()
 		if win._editToggle and win._editToggle.CurrentValue then
 			win._editToggle.CurrentValue = false
 			win._editToggle._paint()
 		end
 	end
+end
+
+-- Window:CreateMusicTab(name, icon, playerSettings): player, floating widget,
+-- Spotify login, lyrics search and "add a song", ready made.
+function WindowClass:CreateMusicTab(name, icon, settings)
+	settings = settings or {}
+	local tab = self:CreateTab(name or "Music", icon or "volume-2")
+	settings.Flag = settings.Flag or "Dotframe_MusicVolume"
+	tab:CreateSection("Player")
+	local player = tab:CreateMusicPlayer(settings)
+	local top = { tab:CreateColumns(2) }
+	top[1]:CreateToggle({ Name = "Floating widget", CurrentValue = settings.Widget == true, Flag = "Dotframe_MusicWidget", Callback = function(on)
+		if on then
+			player:ShowWidget()
+		else
+			player:HideWidget()
+		end
+	end })
+	top[2]:CreateToggle({ Name = "Lyrics on screen", CurrentValue = player.ShowLyrics, Flag = "Dotframe_MusicLyrics", Callback = function(on)
+		player:SetLyricsVisible(on)
+	end })
+	local SOURCES = { Songs = "Songs", Spotify = "Spotify", ["This PC"] = "PC", ["Lyrics only"] = "Lyrics" }
+	local source
+	source = tab:CreateDropdown({ Name = "Play from", Options = { "Songs", "This PC", "Spotify", "Lyrics only" }, CurrentOption = { "Songs" }, Flag = "Dotframe_MusicSource", Callback = function(opts)
+		local want = SOURCES[opts[1]] or "Songs"
+		if not player:SetSource(want) then
+			task.delay(0.1, function()
+				source:Set({ "Songs" })
+			end)
+		end
+	end })
+	local timing = tab:CreateExpander({ Name = "Lyrics timing", Description = "If the lyrics run early or late", Icon = "clock" })
+	local offsetLabel = timing:CreateLabel("Offset: 0.0 s")
+	local function showOffset()
+		offsetLabel:Set(string.format("Offset: %+.1f s", player.LyricsOffset or 0))
+	end
+	local nudge = { timing:CreateColumns(3) }
+	nudge[1]:CreateButton({ Name = "Earlier", Callback = function()
+		player:NudgeLyrics(0.5)
+		showOffset()
+	end })
+	nudge[2]:CreateButton({ Name = "Later", Callback = function()
+		player:NudgeLyrics(-0.5)
+		showOffset()
+	end })
+	nudge[3]:CreateButton({ Name = "Reset", Callback = function()
+		player:SetLyricsOffset(0)
+		showOffset()
+	end })
+
+	-- This PC
+	tab:CreateSection("This PC (Windows)")
+	local pcSetup = tab:CreateExpander({ Name = "Use music from this PC", Description = "Spotify, SoundCloud, YouTube... no account needed", Icon = "monitor" })
+	pcSetup:CreateParagraph({
+		Title = "How it works",
+		Content = "A small helper reads what Windows is playing (the same info as the media pop-up you get from the volume keys) and passes it to Dotframe. It only reads and writes files in its own folder.\n"
+			.. "1. Press Set up below. Dotframe puts the helper in your executor's workspace folder, in Dotframe > NowPlaying.\n"
+			.. "2. Open that folder (most executors have an Open workspace button) and double-click Start-NowPlaying.bat. Keep its window open.\n"
+			.. "3. Set Play from to This PC and play music in any app.\n"
+			.. "Windows only. Some apps don't share the song position: then the lyrics start when the song changes, and Lyrics timing fixes any drift.",
+	})
+	local pcCols = { pcSetup:CreateColumns(2) }
+	pcCols[1]:CreateButton({ Name = "Set up", Callback = function()
+		local ok, result = installHelper()
+		if not ok then
+			Dotframe:Notify({ Title = "This PC", Content = tostring(result), Duration = 5 })
+		elseif #result > 0 then
+			Dotframe:Notify({ Title = "This PC", Content = "Your executor blocked .bat/.ps1 files, so they were saved with .txt added. Remove the .txt from both names, then run Start-NowPlaying.bat.", Duration = 9 })
+		else
+			Dotframe:Notify({ Title = "This PC", Content = "Done. Open workspace > Dotframe > NowPlaying and run Start-NowPlaying.bat.", Duration = 6 })
+		end
+	end })
+	pcCols[2]:CreateButton({ Name = "Use This PC", Callback = function()
+		source:Set({ "This PC" })
+	end })
+
+	-- Spotify
+	tab:CreateSection("Spotify")
+	local status = tab:CreateLabel("Not connected", "circle-dot")
+	local function showStatus()
+		if Spotify.IsConnected() then
+			status:Set("Connected" .. (Spotify.Premium == false and " · no Premium: lyrics and info only" or ""))
+		else
+			status:Set("Not connected")
+		end
+	end
+	Spotify.Load()
+	showStatus()
+	local setup = tab:CreateExpander({ Name = "Connect Spotify", Description = "Once. Shows lyrics for what you play in Spotify", Icon = "volume-2" })
+	setup:CreateParagraph({
+		Title = "Steps",
+		Content = "Since February 2026 Spotify only lets developer apps work for accounts with Spotify Premium. Without Premium the Web API box can't be ticked: use Find lyrics below instead.\n"
+			.. "1. Go to developer.spotify.com/dashboard, log in and create an app (any name). Tick Web API.\n"
+			.. "2. Add this Redirect URI to the app exactly: " .. SPOTIFY_REDIRECT .. "\n"
+			.. "3. Copy the app's Client ID and Client Secret into the boxes below.\n"
+			.. "4. Press Copy login link, open it in your browser and agree.\n"
+			.. "5. The browser then shows a page that won't load. That's expected: copy its whole address and paste it below, then press Connect.\n"
+			.. "Your login is saved in " .. SPOTIFY_FILE .. " on this computer. Never share that file.",
+	})
+	local clientId, clientSecret, address = Spotify.ClientId or "", Spotify.ClientSecret or "", ""
+	setup:CreateInput({ Name = "Client ID", CurrentValue = clientId, PlaceholderText = "From your Spotify app", RemoveTextAfterFocusLost = false, Callback = function(t)
+		clientId = trim(t)
+	end })
+	setup:CreateInput({ Name = "Client Secret", PlaceholderText = "From your Spotify app", RemoveTextAfterFocusLost = false, Callback = function(t)
+		clientSecret = trim(t)
+	end })
+	setup:CreateButton({ Name = "Copy login link", Callback = function()
+		if clientId == "" then
+			Dotframe:Notify({ Title = "Spotify", Content = "Enter the Client ID first.", Duration = 3 })
+			return
+		end
+		local url = Spotify.LoginUrl(clientId)
+		local copy = fn(setclipboard) or fn(toclipboard)
+		if copy and pcall(copy, url) then
+			Dotframe:Notify({ Title = "Spotify", Content = "Login link copied. Paste it into your browser.", Duration = 4 })
+		else
+			print("[Dotframe] Spotify login link: " .. url)
+			Dotframe:Notify({ Title = "Spotify", Content = "Couldn't copy. The link is printed in the console (F9).", Duration = 5 })
+		end
+	end })
+	setup:CreateInput({ Name = "Address after login", PlaceholderText = "http://127.0.0.1:8888/callback?code=...", RemoveTextAfterFocusLost = false, Callback = function(t)
+		address = t
+	end })
+	local connectCols = { setup:CreateColumns(2) }
+	connectCols[1]:CreateButton({ Name = "Connect", Callback = function()
+		local ok, err = Spotify.Connect(clientId, clientSecret, address)
+		if ok then
+			Dotframe:Notify({ Title = "Spotify", Content = "Connected. Play something in Spotify.", Duration = 4 })
+			source:Set({ "Spotify" })
+			setup:Close()
+		else
+			Dotframe:Notify({ Title = "Spotify", Content = "Couldn't connect: " .. tostring(err), Duration = 6 })
+		end
+		showStatus()
+	end })
+	connectCols[2]:CreateButton({ Name = "Disconnect", Callback = function()
+		Spotify.Forget()
+		if player.Source == "Spotify" then
+			source:Set({ "Songs" })
+		end
+		showStatus()
+	end })
+	player.SourceChanged:Connect(showStatus)
+
+	-- Lyrics search (any app: SoundCloud, YouTube, Apple Music...)
+	tab:CreateSection("Find lyrics")
+	tab:CreateParagraph({ Title = "For any app", Content = "Search a song, pick it, then press Start when the song starts. Use Lyrics timing above if they drift." })
+	local query, results, picked = "", {}, nil
+	local resultList
+	local searchCols = { tab:CreateColumns({ 2, 1 }) }
+	searchCols[1]:CreateInput({ Name = "Song and artist", PlaceholderText = "e.g. song name artist", RemoveTextAfterFocusLost = false, Callback = function(t)
+		query = t
+	end })
+	searchCols[2]:CreateButton({ Name = "Search", Callback = function()
+		if trim(query) == "" then
+			Dotframe:Notify({ Title = "Lyrics", Content = "Type a song name first.", Duration = 3 })
+			return
+		end
+		results = searchLyrics(query)
+		local names = {}
+		for _, r in ipairs(results) do
+			table.insert(names, r.Name .. " · " .. r.Artist .. " (" .. fmtTime(r.Duration) .. (r.Synced and "" or ", not timed") .. ")")
+		end
+		resultList:Refresh(names)
+		picked = results[1]
+		if #names > 0 then
+			resultList:Set({ names[1] })
+			resultList:Open()
+		else
+			Dotframe:Notify({ Title = "Lyrics", Content = "Nothing found. Try fewer words.", Duration = 3 })
+		end
+	end })
+	resultList = tab:CreateDropdown({ Name = "Results", Options = {}, CurrentOption = {}, MultipleOptions = false, Callback = function(opts)
+		for i, r in ipairs(results) do
+			if string.sub(opts[1] or "", 1, #r.Name + #r.Artist + 3) == r.Name .. " · " .. r.Artist then
+				picked = results[i]
+				break
+			end
+		end
+	end })
+	tab:CreateButton({ Name = "Start (press when the song starts)", Callback = function()
+		if not picked then
+			Dotframe:Notify({ Title = "Lyrics", Content = "Search and pick a song first.", Duration = 3 })
+			return
+		end
+		player:ShowLyrics(picked.Lyrics, { Name = picked.Name, Artist = picked.Artist, Duration = picked.Duration > 0 and picked.Duration or nil })
+		source:Set({ "Lyrics only" })
+	end })
+
+	-- Songs
+	tab:CreateSection("Add a song")
+	local newId, newName, newArtist = "", "", ""
+	local add = { tab:CreateColumns(3) }
+	add[1]:CreateInput({ Name = "Id or file", PlaceholderText = "123456 / song.mp3", RemoveTextAfterFocusLost = false, Callback = function(t)
+		newId = trim(t)
+	end })
+	add[2]:CreateInput({ Name = "Name", PlaceholderText = "Song", RemoveTextAfterFocusLost = false, Callback = function(t)
+		newName = trim(t)
+	end })
+	add[3]:CreateInput({ Name = "Artist", PlaceholderText = "Artist", RemoveTextAfterFocusLost = false, Callback = function(t)
+		newArtist = trim(t)
+	end })
+	tab:CreateButton({ Name = "Add and play", Callback = function()
+		if newId == "" then
+			Dotframe:Notify({ Title = "Music", Content = "Type an audio id or a file path first.", Duration = 3 })
+			return
+		end
+		source:Set({ "Songs" })
+		local index = player:AddTrack({ Name = newName ~= "" and newName or ("Song " .. newId), Artist = newArtist, Id = newId, Lyrics = newName ~= "" and "auto" or nil })
+		player:Play(index)
+	end })
+	return tab, player
 end
 
 -- Window:CreateMobileTab(name, icon): lets players build their own buttons.
@@ -6380,22 +7964,23 @@ function WindowClass:CreateMobileTab(name, icon)
 			Position = UDim2.fromScale(0.86 - (count % 3) * 0.1, 0.72 - math.floor(count / 3) % 3 * 0.15),
 		})
 		Mobile.Save()
-		Dotframe:Notify({ Title = "Button added", Content = "Turn on Edit layout to move it", Duration = 3 })
+		if tab._rebuildList then
+			tab._rebuildList()
+		end
+		Dotframe:Notify({ Title = "Button added", Content = "Find it under Your buttons to move it or change its size", Duration = 3 })
 	end })
 
 	tab:CreateSection("Layout")
-	self._editToggle = tab:CreateToggle({ Name = "Edit layout", CurrentValue = false, Callback = function(on)
+	self._editToggle = tab:CreateToggle({ Name = "Move all buttons", CurrentValue = false, Callback = function(on)
 		if on ~= Mobile.Editing then
 			Dotframe:SetMobileEditing(on)
 		end
 	end })
-	tab:CreateSlider({ Name = "Button size", Range = { 40, 96 }, Increment = 2, Suffix = "px", CurrentValue = Mobile.Size, Flag = "Dotframe_MobileSize", Callback = function(v)
+	tab:CreateSlider({ Name = "Size for new buttons", Range = { 40, 96 }, Increment = 2, Suffix = "px", CurrentValue = Mobile.Size, Flag = "Dotframe_MobileSize", Callback = function(v)
 		Mobile.Size = v
-		repaintMobile()
 	end })
-	tab:CreateSlider({ Name = "Button opacity", Range = { 10, 100 }, Increment = 5, Suffix = "%", CurrentValue = math.floor((1 - Mobile.Opacity) * 100 + 0.5), Flag = "Dotframe_MobileOpacity", Callback = function(v)
+	tab:CreateSlider({ Name = "Opacity for new buttons", Range = { 10, 100 }, Increment = 5, Suffix = "%", CurrentValue = math.floor((1 - Mobile.Opacity) * 100 + 0.5), Flag = "Dotframe_MobileOpacity", Callback = function(v)
 		Mobile.Opacity = 1 - v / 100
-		repaintMobile()
 	end })
 	tab:CreateToggle({ Name = "Show buttons", CurrentValue = true, Flag = "Dotframe_MobileVisible", Callback = function(on)
 		Mobile.Visible = on
@@ -6417,10 +8002,81 @@ function WindowClass:CreateMobileTab(name, icon)
 		clear:Set("Remove all buttons")
 		MobileStore:Set({})
 		queueSave()
+		tab._rebuildList()
 	end })
 	Dotframe.Flags.Dotframe_MobileButtons = MobileStore
+
+	-- One fold-out row per button, each with its own settings.
+	tab:CreateSection("Your buttons")
+	local listItems, emptyLabel = {}, nil
+	local function rebuildList()
+		for i = #listItems, 1, -1 do
+			pcall(listItems[i].Destroy, listItems[i])
+		end
+		listItems = {}
+		if emptyLabel then
+			emptyLabel.Destroy()
+			emptyLabel = nil
+		end
+		local any = false
+		for _, b in ipairs(Mobile.Buttons) do
+			if b.Alive and b.Options.Saved then
+				any = true
+				local function describe()
+					return math.floor(b.Size) .. " px" .. (b.Locked and " · locked" or "") .. (b.Hidden and " · hidden" or "")
+				end
+				local group = tab:CreateExpander({ Name = b.Label, Description = describe(), Icon = "smartphone" })
+				table.insert(listItems, group)
+				local function add(el)
+					table.insert(listItems, el)
+					return el
+				end
+				local columns = { group:CreateColumns(2) }
+				add(columns[1]:CreateButton({ Name = "Move it", Callback = function()
+					b:Edit(true)
+				end }))
+				add(columns[2]:CreateButton({ Name = "Remove", Callback = function()
+					b:Destroy()
+					Mobile.Save()
+					rebuildList()
+				end }))
+				add(group:CreateSlider({ Name = "Size", Range = { 40, 120 }, Increment = 2, Suffix = "px", CurrentValue = b.Size, Callback = function(v)
+					b:SetSize(v)
+					group:Set(nil, describe())
+					Mobile.Save()
+				end }))
+				add(group:CreateSlider({ Name = "Opacity", Range = { 10, 100 }, Increment = 5, Suffix = "%", CurrentValue = math.floor((1 - b.Opacity) * 100 + 0.5), Callback = function(v)
+					b:SetOpacity(1 - v / 100)
+					Mobile.Save()
+				end }))
+				add(group:CreateInput({ Name = "Text", CurrentValue = b.Label, PlaceholderText = b.Label, RemoveTextAfterFocusLost = false, Callback = function(t)
+					if t ~= "" then
+						b:SetLabel(t)
+						group:Set(t)
+						Mobile.Save()
+					end
+				end }))
+				local toggles = { group:CreateColumns(2) }
+				add(toggles[1]:CreateToggle({ Name = "Lock", CurrentValue = b.Locked, Callback = function(on)
+					b:SetLocked(on)
+					group:Set(nil, describe())
+					Mobile.Save()
+				end }))
+				add(toggles[2]:CreateToggle({ Name = "Hide", CurrentValue = b.Hidden, Callback = function(on)
+					b:SetHidden(on)
+					group:Set(nil, describe())
+					Mobile.Save()
+				end }))
+			end
+		end
+		if not any then
+			emptyLabel = tab:CreateLabel("No buttons yet. Add one above.")
+		end
+	end
+	tab._rebuildList = rebuildList
 	-- New elements may have been added since: refresh the list on open.
 	tab._onShow = function()
+		rebuildList()
 		local opts = labels()
 		action:Refresh(opts)
 		if not table.find(opts, selected) then
