@@ -546,6 +546,16 @@ local GLYPH_ROWS = {
 	["?"] = { "01110", "10001", "00001", "00010", "00100", "00000", "00100" },
 	["_"] = { "00000", "00000", "00000", "00000", "00000", "00000", "11111" },
 	[" "] = { "00000", "00000", "00000", "00000", "00000", "00000", "00000" },
+	["'"] = { "00100", "00100", "01000", "00000", "00000", "00000", "00000" },
+	[","] = { "00000", "00000", "00000", "00000", "01100", "00100", "01000" },
+	['"'] = { "01010", "01010", "00000", "00000", "00000", "00000", "00000" },
+	["("] = { "00010", "00100", "01000", "01000", "01000", "00100", "00010" },
+	[")"] = { "01000", "00100", "00010", "00010", "00010", "00100", "01000" },
+	["&"] = { "01100", "10010", "10100", "01000", "10101", "10010", "01101" },
+	[";"] = { "00000", "01100", "01100", "00000", "01100", "00100", "01000" },
+	["*"] = { "00000", "10101", "01110", "11111", "01110", "10101", "00000" },
+	["#"] = { "01010", "01010", "11111", "01010", "11111", "01010", "01010" },
+	["="] = { "00000", "00000", "11111", "00000", "11111", "00000", "00000" },
 }
 
 -- Pre-compute lit dot coordinates once.
@@ -561,6 +571,14 @@ for char, rows in pairs(GLYPH_ROWS) do
 	end
 	GLYPHS[char] = points
 end
+
+-- Dot style for every dot-matrix title, number and icon: "Dots" (round),
+-- "Pixels" (square, also lighter to draw) or "Text" (titles and numbers as
+-- normal text in the UI font; icons stay as pixels).
+local DOT_STYLE = "Dots"
+-- Performance mode: fewer effects and updates (Dotframe:SetPerformanceMode).
+local Perf = { Low = false }
+local dotViews = setmetatable({}, { __mode = "k" })
 
 local DotText = {}
 DotText.__index = DotText
@@ -583,6 +601,7 @@ function DotText.new(parent, opts)
 		ZIndex = opts.ZIndex or 1,
 		Parent = parent,
 	})
+	dotViews[self] = true
 	self:SetText(opts.Text or "")
 	return self
 end
@@ -597,7 +616,7 @@ function DotText:_dot(i)
 			ZIndex = self.Frame.ZIndex,
 			Parent = self.Frame,
 		})
-		if self.Dot >= 3 then
+		if self.Dot >= 3 and DOT_STYLE == "Dots" then
 			round(d)
 		end
 		self._pool[i] = d
@@ -613,6 +632,36 @@ function DotText:SetText(text)
 	end
 	self.Text = text
 	local step = self.Dot + self.Gap
+	if DOT_STYLE == "Text" then
+		local h = 7 * step - self.Gap
+		local size = math.floor(h * 1.3 + 0.5)
+		if not self.Label then
+			self.Label = create("TextLabel", {
+				BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5),
+				TextXAlignment = Enum.TextXAlignment.Left, ZIndex = self.Frame.ZIndex, Parent = self.Frame,
+			})
+		end
+		local width
+		local ok, measured = pcall(function()
+			return TextService:GetTextSize(text, size, Enum.Font.GothamBold, Vector2.new(4000, 400))
+		end)
+		width = ok and measured and measured.X or (#text * size * 0.62)
+		self.Label.Visible = true
+		self.Label.FontFace = FONT_BOLD
+		self.Label.TextSize = size
+		self.Label.TextColor3 = self.Color
+		self.Label.Text = text
+		self.Label.Size = UDim2.new(0, math.ceil(width) + 2, 0, size + 4)
+		for _, d in ipairs(self._pool) do
+			d.Visible = false
+		end
+		self.Width = math.ceil(width)
+		self.Frame.Size = UDim2.fromOffset(self.Width, h)
+		return
+	end
+	if self.Label then
+		self.Label.Visible = false
+	end
 	local count, x = 0, 0
 	for char in string.gmatch(text, ".") do
 		for _, point in ipairs(GLYPHS[char] or GLYPHS["?"]) do
@@ -651,6 +700,20 @@ function DotText:SetColor(color)
 	for _, d in ipairs(self._pool) do
 		d.BackgroundColor3 = color
 	end
+	if self.Label then
+		self.Label.TextColor3 = color
+	end
+end
+
+-- Rebuilds the dots after the dot style changes.
+function DotText:_restyle()
+	for _, d in ipairs(self._pool) do
+		d:Destroy()
+	end
+	self._pool = {}
+	local text = self.Text or ""
+	self.Text = nil
+	self:SetText(text)
 end
 
 Dotframe.DotText = DotText
@@ -1409,6 +1472,9 @@ function Dotframe:CreateWindow(settings)
 	if settings.Font or settings.MonoFont then
 		setUiFonts(settings.Font, settings.MonoFont)
 	end
+	if settings.DotStyle then
+		DOT_STYLE = (settings.DotStyle == "Pixels" or settings.DotStyle == "Text") and settings.DotStyle or "Dots"
+	end
 	if type(settings.Theme) == "string" and Themes[settings.Theme] then
 		for k, v in pairs(Themes[settings.Theme]) do
 			Theme[k] = v
@@ -1840,6 +1906,9 @@ function Dotframe:CreateWindow(settings)
 		self:SetBackground(bg)
 	end
 	self:SetBlur(settings.Blur ~= false, settings.BlurStrength or settings.BlurSize or 1)
+	if settings.PerformanceMode then
+		Dotframe:SetPerformanceMode(true)
+	end
 	if settings.Effect then
 		local e = settings.Effect
 		if type(e) == "table" then
@@ -2388,6 +2457,49 @@ end
 function WindowClass:SetReduceMotion(on)
 	Anim.Reduce = on and true or false
 	self:_effectsPlaying(self.Visible)
+end
+
+-- Performance mode: turns off the window blur, background effects, music
+-- visualizer and 3D lyric effects, uses square pixels instead of round dots,
+-- reduces motion and halves the music update rate. Turning it off puts back
+-- what it changed.
+function Dotframe:SetPerformanceMode(on)
+	on = on and true or false
+	if on == Perf.Low then
+		return
+	end
+	local win = Window
+	if on then
+		Perf.saved = { blur = win and win._blurOn, effect = win and win._effect and win._effect.Name, reduce = Anim.Reduce, dots = DOT_STYLE }
+		Perf.Low = true
+		if win then
+			win:SetBlur(false)
+			win:SetEffect("None")
+			win:SetReduceMotion(true)
+		end
+		if DOT_STYLE == "Dots" then
+			Dotframe:SetDotStyle("Pixels")
+		end
+	else
+		Perf.Low = false
+		local saved = Perf.saved or {}
+		if win then
+			if saved.blur then
+				win:SetBlur(true)
+			end
+			if saved.effect and saved.effect ~= "None" then
+				win:SetEffect(saved.effect)
+			end
+			win:SetReduceMotion(saved.reduce == true)
+		end
+		if saved.dots and saved.dots ~= DOT_STYLE then
+			Dotframe:SetDotStyle(saved.dots)
+		end
+	end
+	repaint()
+end
+function Dotframe:GetPerformanceMode()
+	return Perf.Low
 end
 
 -- Small windows: smaller title dots, and search shrinks to an icon that
@@ -4598,6 +4710,7 @@ DotIcon.__index = DotIcon
 function DotIcon.new(parent, name, dot, gap, props)
 	props = props or {}
 	local self = setmetatable({ Dot = dot or 2, Gap = gap or 1, _pool = {}, Color = props.Color or Color3.new(1, 1, 1) }, DotIcon)
+	dotViews[self] = true
 	local size = 7 * (self.Dot + self.Gap) - self.Gap
 	self.Frame = create("Frame", {
 		Name = "DotIcon", Size = UDim2.fromOffset(size, size), BackgroundTransparency = 1,
@@ -4626,7 +4739,7 @@ function DotIcon:Set(name)
 						Size = UDim2.fromOffset(self.Dot, self.Dot), BorderSizePixel = 0, BackgroundColor3 = self.Color,
 						ZIndex = self.Frame.ZIndex, Parent = self.Frame,
 					})
-					if self.Dot >= 3 then
+					if self.Dot >= 3 and DOT_STYLE == "Dots" then
 						round(d)
 					end
 					self._pool[n] = d
@@ -4639,6 +4752,41 @@ function DotIcon:Set(name)
 	for i = n + 1, #self._pool do
 		self._pool[i].Visible = false
 	end
+end
+
+function DotIcon:_restyle()
+	for _, d in ipairs(self._pool) do
+		d:Destroy()
+	end
+	self._pool = {}
+	local name = self.Name
+	self.Name = nil
+	self:Set(name)
+	self:_recolor()
+end
+
+function DotIcon:_recolor()
+	for _, d in ipairs(self._pool) do
+		d.BackgroundColor3 = self.Color
+	end
+end
+
+-- Dotframe:SetDotStyle("Dots" | "Pixels" | "Text")
+function Dotframe:SetDotStyle(style)
+	style = (style == "Pixels" or style == "Text") and style or "Dots"
+	if style == DOT_STYLE then
+		return
+	end
+	DOT_STYLE = style
+	for view in pairs(dotViews) do
+		if view.Frame and view.Frame.Parent then
+			view:_restyle()
+		end
+	end
+	repaint()
+end
+function Dotframe:GetDotStyle()
+	return DOT_STYLE
 end
 
 function DotIcon:SetColor(color)
@@ -4931,18 +5079,10 @@ function LyricsView.new(parent, opts)
 		Name = "DotframeLyrics", ResetOnSpawn = false, DisplayOrder = 65, IgnoreGuiInset = true,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Enabled = false, Parent = parent,
 	})
-	local where = opts.Position or "Bottom"
-	local ay, sy, oy = 1, 1, -28
-	if where == "Center" then
-		ay, sy, oy = 0.5, 0.5, 0
-	elseif where == "Top" then
-		ay, sy, oy = 0, 0, 56
-	end
-	self.holder = create("Frame", {
-		AnchorPoint = Vector2.new(0.5, ay), Position = UDim2.new(0.5, 0, sy, oy), Size = UDim2.new(0.92, 0, 0, 196),
-		BackgroundTransparency = 1, Parent = self.gui,
-	})
+	self.holder = create("Frame", { Size = UDim2.new(0.92, 0, 0, 196), BackgroundTransparency = 1, Parent = self.gui })
 	create("UISizeConstraint", { MaxSize = Vector2.new(860, 196), Parent = self.holder })
+	self.holderScale = create("UIScale", { Scale = tonumber(opts.ScreenScale) or 1, Parent = self.holder })
+	self:SetPosition(opts.ScreenPosition or opts.Position or "Bottom")
 
 	-- Now playing chip.
 	local chip = create("Frame", {
@@ -4978,6 +5118,22 @@ function LyricsView.new(parent, opts)
 		Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0, 162), BackgroundTransparency = 1, Parent = self.holder,
 	})
 	return self
+end
+
+-- "Bottom", "Center" or "Top".
+function LyricsView:SetPosition(where)
+	local ay, sy, oy = 1, 1, -28
+	if where == "Center" then
+		ay, sy, oy = 0.5, 0.5, 0
+	elseif where == "Top" then
+		ay, sy, oy = 0, 0, 56
+	end
+	self.holder.AnchorPoint = Vector2.new(0.5, ay)
+	self.holder.Position = UDim2.new(0.5, 0, sy, oy)
+end
+
+function LyricsView:SetScale(scale)
+	self.holderScale.Scale = math.clamp(tonumber(scale) or 1, 0.5, 2)
 end
 
 function LyricsView:SetFont(family)
@@ -5257,10 +5413,15 @@ function LyricsView:Destroy()
 	self.gui:Destroy()
 end
 
--- 3D lyrics: big words floating in the world around your character. Each line
--- gets its own spot (left, right, up high...), the words light up as they're
--- sung, and finished lines drift up and fade. The words follow your character
--- at a distance and turn to face the camera. Nothing has collisions.
+-- 3D lyrics in the world around your character. Each line gets its own spot,
+-- the words light up as they're sung, and finished lines drift away and fade.
+-- Three looks:
+--   "Blocks" - solid 3D letters built from parts (dot-matrix font, merged
+--              into blocks so there are few parts)
+--   "Dots"   - solid 3D letters made of round dots (more parts)
+--   "Words"  - flat floating words in any font (a SurfaceGui)
+-- Nothing has collisions, touch or raycast hits. Solid letters are welded to
+-- one invisible root, so moving a whole line is a single CFrame change.
 local LyricsWorld = {}
 LyricsWorld.__index = LyricsWorld
 
@@ -5272,6 +5433,7 @@ local WORLD_REF = 22
 local WORLD_PPS = 40 -- pixels per stud on the word panels
 local WORLD_W, WORLD_H = 20, 10 -- panel size in studs
 local SPARKLE = "rbxasset://textures/particles/sparkles_main.dds"
+local WHITE = Color3.new(1, 1, 1)
 
 local function words(text)
 	local out = {}
@@ -5280,6 +5442,85 @@ local function words(text)
 	end
 	return out
 end
+
+local function noQuery(part)
+	pcall(function()
+		part.CanQuery = false -- only allowed once CanCollide is off
+	end)
+end
+
+-- Glyphs as a few merged rectangles instead of single pixels.
+local GLYPH_RECTS = {}
+local function glyphRects(ch)
+	local cached = GLYPH_RECTS[ch]
+	if cached then
+		return cached
+	end
+	local rows = GLYPH_ROWS[ch]
+	if not rows then
+		return nil
+	end
+	local on = function(x, y)
+		return y <= 7 and x <= 5 and string.sub(rows[y], x, x) == "1"
+	end
+	local used, out = {}, {}
+	for y = 1, 7 do
+		local x = 1
+		while x <= 5 do
+			if on(x, y) and not used[y * 10 + x] then
+				local w = 0
+				while on(x + w, y) and not used[y * 10 + x + w] do
+					w = w + 1
+				end
+				local h = 1
+				while true do
+					local ok = y + h <= 7
+					for i = 0, w - 1 do
+						if not ok then
+							break
+						end
+						ok = on(x + i, y + h) and not used[(y + h) * 10 + x + i]
+					end
+					if not ok then
+						break
+					end
+					h = h + 1
+				end
+				for yy = y, y + h - 1 do
+					for i = 0, w - 1 do
+						used[yy * 10 + x + i] = true
+					end
+				end
+				table.insert(out, { x - 1, y - 1, w, h })
+				x = x + w
+			else
+				x = x + 1
+			end
+		end
+	end
+	GLYPH_RECTS[ch] = out
+	return out
+end
+
+-- Upper-cases and swaps curly quotes and dashes. Returns nil when the line has
+-- characters the block font doesn't have (it then shows as floating words).
+local function blockText(text)
+	text = string.upper(tostring(text or ""))
+	text = string.gsub(text, "\226\128[\152\153]", "'")
+	text = string.gsub(text, "\226\128[\156\157]", '"')
+	text = string.gsub(text, "\226\128\166", "...")
+	text = string.gsub(text, "\226\128[\147\148]", "-")
+	if string.find(text, "[\128-\255]") then
+		return nil
+	end
+	for ch in string.gmatch(text, "%S") do
+		if not GLYPH_ROWS[ch] then
+			return nil
+		end
+	end
+	return text
+end
+Dotframe._blockText = blockText
 
 function LyricsWorld.new(opts)
 	opts = opts or {}
@@ -5292,11 +5533,51 @@ function LyricsWorld.new(opts)
 		turnSpeed = tonumber(opts.TurnSpeed) or 2.5, beat = 0,
 		maid = Maid.new(), world = true,
 	}, LyricsWorld)
+	self.look = {}
+	self:_setLook(opts)
 	self.folder = create("Folder", { Name = "DotframeLyrics3D" })
 	self.maid:Give(RunService.RenderStepped:Connect(function(dt)
 		self:_step(dt)
 	end))
 	return self
+end
+
+-- Look options (all optional): Style ("Blocks" | "Dots" | "Words"), Material
+-- (an Enum.Material name), Depth (studs), Shadows, Glow (the sung word glows),
+-- SungColor, HighlightColor (nil = accent), UpcomingColor, UpcomingOpacity.
+function LyricsWorld:_setLook(o)
+	local look = self.look
+	local style = o.Style3D or o.Style
+	if style == "Blocks" or style == "Dots" or style == "Words" then
+		look.style = style
+	end
+	look.style = look.style or "Blocks"
+	if o.Material then
+		local ok, m = pcall(function()
+			return Enum.Material[o.Material]
+		end)
+		look.material = ok and m or look.material
+	end
+	look.material = look.material or Enum.Material.SmoothPlastic
+	look.depth = tonumber(o.Depth) or look.depth or 0.6
+	if o.Shadows ~= nil then
+		look.shadows = o.Shadows == true
+	end
+	if o.Glow ~= nil then
+		look.glow = o.Glow ~= false
+	elseif look.glow == nil then
+		look.glow = true
+	end
+	look.sung = o.SungColor or look.sung or WHITE
+	if o.HighlightColor ~= nil then
+		look.highlight = o.HighlightColor or nil
+	end
+	look.upcoming = o.UpcomingColor or look.upcoming or WHITE
+	look.upcomingOp = tonumber(o.UpcomingOpacity) or look.upcomingOp or 0.4
+end
+
+function LyricsWorld:_hi()
+	return self.look.highlight or Theme.Accent
 end
 
 -- Where the words hang and which way "forward" is, by the Follow setting:
@@ -5322,7 +5603,160 @@ function LyricsWorld:_spot(index)
 	return s[1] * k, s[2] + self.height, self.distance + s[3] * k
 end
 
+-- Shared by both kinds of line: the root part, sparkles and light.
+function LyricsWorld:_effectsOn(part)
+	local sparks = create("ParticleEmitter", {
+		Texture = SPARKLE, Rate = 0, Lifetime = NumberRange.new(0.8, 1.6), Speed = NumberRange.new(0.5, 2.5),
+		SpreadAngle = Vector2.new(180, 180), LightEmission = 1, LightInfluence = 0, Enabled = true,
+		Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.45), NumberSequenceKeypoint.new(1, 0) }),
+		Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.1), NumberSequenceKeypoint.new(1, 1) }),
+		Parent = part,
+	})
+	local light = create("PointLight", { Brightness = 0, Range = 18, Shadows = false, Parent = part })
+	return sparks, light
+end
+
+function LyricsWorld:_reset(obj, text, index, kind)
+	obj.kind = kind or "line"
+	obj.text = text
+	obj.index = index
+	obj.alpha, obj.alphaTo = 0, 1
+	obj.rise, obj.riseTo = -2, 0
+	obj.size, obj.sizeTo = 0.8, 1
+	obj.back, obj.backTo = 0, 0
+	obj.leaving, obj.spot, obj.active = nil, nil, nil
+	obj.glow = 0
+	obj.applied = nil
+	obj.lastAt, obj.lastLook = nil, nil
+	obj.sparks.Rate = 0
+	obj.light.Brightness = 0
+	obj.light.Color = self:_hi()
+end
+
+-- Each word gets a share of the line's time by its length.
+local function timeWords(list)
+	local total = 0
+	for _, w in ipairs(list) do
+		total = total + w.len
+	end
+	local acc = 0
+	for _, w in ipairs(list) do
+		w.from = acc / math.max(1, total)
+		acc = acc + w.len
+		w.to = acc / math.max(1, total)
+	end
+end
+
 function LyricsWorld:_make(text, index, kind)
+	kind = kind or "line"
+	if kind == "line" and self.look.style ~= "Words" then
+		local block = blockText(text)
+		if block then
+			return self:_makeSolid(block, index)
+		end
+	end
+	return self:_makeWords(text, index, kind)
+end
+
+-- Solid 3D letters.
+function LyricsWorld:_makeSolid(text, index)
+	local look = self.look
+	local p = 0.34 * self.size -- one font pixel, in studs
+	local list = words(text)
+	if #list == 0 then
+		list = { "..." }
+	end
+	-- Wrap words into rows no wider than maxW.
+	local maxW = 32 * self.size
+	local rows, row, rowW = {}, {}, 0
+	for _, w in ipairs(list) do
+		local ww = #w * 6 * p - p
+		local add = (#row > 0 and 4 * p or 0) + ww
+		if #row > 0 and rowW + add > maxW then
+			table.insert(rows, { words = row, width = rowW })
+			row, rowW = {}, 0
+			add = ww
+		end
+		table.insert(row, w)
+		rowW = rowW + add
+	end
+	table.insert(rows, { words = row, width = rowW })
+	local rowH, rowGap = 7 * p, 3 * p
+	local H = #rows * rowH + (#rows - 1) * rowGap
+	local W = 0
+	for _, r in ipairs(rows) do
+		W = math.max(W, r.width)
+	end
+
+	local root = create("Part", {
+		Name = "Line", Anchored = true, CanCollide = false, CanTouch = false, CastShadow = false,
+		Transparency = 1, Size = Vector3.new(W + 1, H + 1, look.depth),
+	})
+	noQuery(root)
+	local model = create("Model", { Name = "LyricLine" })
+	root.Parent = model
+	model.PrimaryPart = root
+	local obj = { solid = true, part = root, model = model, words = {} }
+	obj.sparks, obj.light = self:_effectsOn(root)
+	local dots = look.style == "Dots"
+	local y = H / 2
+	for _, r in ipairs(rows) do
+		local x = -r.width / 2
+		for _, w in ipairs(r.words) do
+			local entry = { parts = {}, len = #w + 1, op = look.upcomingOp, state = -1 }
+			for ci = 1, #w do
+				local ch = string.sub(w, ci, ci)
+				if dots then
+					for _, pt in ipairs(GLYPHS[ch] or {}) do
+						local part = create("Part", {
+							Shape = Enum.PartType.Ball, Size = Vector3.new(p * 0.9, p * 0.9, p * 0.9),
+							CFrame = CFrame.new(x + (pt[1] + 0.5) * p, y - (pt[2] + 0.5) * p, 0),
+						})
+						table.insert(entry.parts, part)
+					end
+				else
+					for _, rc in ipairs(glyphRects(ch) or {}) do
+						local part = create("Part", {
+							Size = Vector3.new(rc[3] * p, rc[4] * p, look.depth),
+							CFrame = CFrame.new(x + (rc[1] + rc[3] / 2) * p, y - (rc[2] + rc[4] / 2) * p, 0),
+						})
+						table.insert(entry.parts, part)
+					end
+				end
+				x = x + 6 * p
+			end
+			x = x + 3 * p -- 6p per letter already includes one pixel gap; words get 4p
+			table.insert(obj.words, entry)
+		end
+		y = y - rowH - rowGap
+	end
+	for _, entry in ipairs(obj.words) do
+		for _, part in ipairs(entry.parts) do
+			part.Anchored = false
+			part.Massless = true
+			part.CanCollide = false
+			part.CanTouch = false
+			noQuery(part)
+			part.CastShadow = look.shadows == true
+			part.Material = look.material
+			part.Color = look.upcoming
+			part.Transparency = 1
+			create("WeldConstraint", { Part0 = root, Part1 = part, Parent = part })
+			part.Parent = root
+		end
+	end
+	timeWords(obj.words)
+	self:_reset(obj, text, index, "line")
+	obj.size, obj.sizeTo = 1, 1
+	self:_through(obj)
+	model.Parent = self.folder
+	table.insert(self.objs, obj)
+	self:_show()
+	return obj
+end
+
+-- Flat floating words (any font), on a pooled SurfaceGui panel.
+function LyricsWorld:_makeWords(text, index, kind)
 	local obj = table.remove(self.pool)
 	if not obj then
 		obj = {}
@@ -5330,13 +5764,10 @@ function LyricsWorld:_make(text, index, kind)
 			Name = "Line", Anchored = true, CanCollide = false, CanTouch = false, CastShadow = false,
 			Transparency = 1, Size = Vector3.new(WORLD_W, WORLD_H, 0.05),
 		})
-		pcall(function()
-			obj.part.CanQuery = false -- only allowed once CanCollide is off
-		end)
+		noQuery(obj.part)
 		obj.gui = create("SurfaceGui", {
 			Face = Enum.NormalId.Front, SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud, PixelsPerStud = WORLD_PPS,
-			LightInfluence = self.lit and 1 or 0, Brightness = 2, AlwaysOnTop = self.onTop, ResetOnSpawn = false,
-			ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = obj.part,
+			Brightness = 2, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = obj.part,
 		})
 		obj.root = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = obj.gui })
 		obj.scale = create("UIScale", { Parent = obj.root })
@@ -5346,31 +5777,10 @@ function LyricsWorld:_make(text, index, kind)
 			Parent = obj.root,
 		})
 		obj.labels = {}
-		-- Effects: sparkles around the line and a light that glows on the world.
-		obj.sparks = create("ParticleEmitter", {
-			Texture = SPARKLE, Rate = 0, Lifetime = NumberRange.new(0.8, 1.6), Speed = NumberRange.new(0.5, 2.5),
-			SpreadAngle = Vector2.new(180, 180), LightEmission = 1, LightInfluence = 0, Enabled = true,
-			Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.45), NumberSequenceKeypoint.new(1, 0) }),
-			Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.1), NumberSequenceKeypoint.new(1, 1) }),
-			Parent = obj.part,
-		})
-		obj.light = create("PointLight", { Brightness = 0, Range = 18, Shadows = false, Parent = obj.part })
+		obj.sparks, obj.light = self:_effectsOn(obj.part)
 	end
-	obj.sparks.Color = ColorSequence.new(Theme.Accent, Color3.new(1, 1, 1))
-	obj.sparks.Rate = 0
-	obj.light.Color = Theme.Accent
-	obj.light.Brightness = 0
-	obj.glow = 0
 	obj.gui.AlwaysOnTop = self.onTop
 	obj.gui.LightInfluence = self.lit and 1 or 0
-	obj.kind = kind or "line"
-	obj.index = index
-	obj.alpha, obj.alphaTo = 0, 1
-	obj.rise, obj.riseTo = -2, 0
-	obj.size, obj.sizeTo = 0.8, 1
-	obj.back, obj.backTo = 0, 0
-	obj.leaving, obj.spot, obj.active = nil, nil, nil
-	obj.posed = false
 	obj.words = {}
 	local list = words(text)
 	if #list == 0 then
@@ -5379,42 +5789,52 @@ function LyricsWorld:_make(text, index, kind)
 	local big = kind == "title" and 40 or (kind == "status" and 52 or 84)
 	local textSize = math.floor(big * self.size + 0.5)
 	local font = kind == "title" and FONT_MONO_BOLD or (self.font and Font.new(self.font, Enum.FontWeight.Bold) or FONT_BOLD)
-	local total = 0
 	for i, w in ipairs(list) do
 		local lbl = obj.labels[i]
 		if not lbl then
+			-- The stroke keeps one thickness: changing it resizes the word and
+			-- shifts the whole line, so the highlight only changes colours.
 			lbl = create("TextLabel", {
 				AutomaticSize = Enum.AutomaticSize.XY, Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1,
 				TextTransparency = 1, LayoutOrder = i, Parent = obj.root,
 			})
-			create("UIStroke", { Name = "Glow", Thickness = 4, Color = Color3.new(0, 0, 0), Transparency = 1, Parent = lbl })
-			create("UIScale", { Name = "Pop", Parent = lbl })
+			create("UIStroke", { Name = "Glow", Thickness = 5, Color = Color3.new(0, 0, 0), Transparency = 1, Parent = lbl })
 			obj.labels[i] = lbl
 		end
 		lbl.Visible = true
 		lbl.Text = w
 		lbl.FontFace = font
 		lbl.TextSize = textSize
-		lbl.TextColor3 = Color3.new(1, 1, 1)
-		lbl.Pop.Scale = 1
-		total = total + #w + 1
-		obj.words[i] = { label = lbl, stroke = lbl.Glow, len = #w + 1, op = kind == "line" and 0.4 or 1, state = -1 }
+		lbl.TextColor3 = kind == "line" and self.look.upcoming or WHITE
+		obj.words[i] = { label = lbl, stroke = lbl.Glow, len = #w + 1, op = kind == "line" and self.look.upcomingOp or 1, state = -1 }
 	end
 	for i = #list + 1, #obj.labels do
 		obj.labels[i].Visible = false
 	end
-	-- Each word gets a share of the line's time by its length.
-	local acc = 0
-	for _, w in ipairs(obj.words) do
-		w.from = acc / total
-		acc = acc + w.len
-		w.to = acc / total
-	end
-	obj.applied = nil
+	timeWords(obj.words)
+	self:_reset(obj, text, index, kind)
 	obj.part.Parent = self.folder
 	table.insert(self.objs, obj)
 	self:_show()
 	return obj
+end
+
+-- Show through walls: floating words draw on top; solid letters get an
+-- outline (Roblox Highlight) that shows through walls.
+function LyricsWorld:_through(obj)
+	if not obj.solid then
+		obj.gui.AlwaysOnTop = self.onTop
+		return
+	end
+	if self.onTop and not obj.highlight then
+		obj.highlight = create("Highlight", {
+			DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = WHITE, FillTransparency = 0.75,
+			OutlineColor = WHITE, OutlineTransparency = 0.2, Adornee = obj.model, Parent = obj.model,
+		})
+	elseif not self.onTop and obj.highlight then
+		obj.highlight:Destroy()
+		obj.highlight = nil
+	end
 end
 
 function LyricsWorld:_drop(obj)
@@ -5426,21 +5846,18 @@ function LyricsWorld:_drop(obj)
 end
 
 -- The line being sung gets the effects: a burst of sparkles, a slow trickle
--- of them, and a light in the accent colour.
+-- of them, and a light in the highlight colour.
 function LyricsWorld:_activate(obj, on)
 	obj.active = on
-	if not self.effects then
+	if not self.effects or Perf.Low or not on then
 		obj.sparks.Rate = 0
 		return
 	end
-	if on then
-		obj.sparks.Color = ColorSequence.new(Theme.Accent, Color3.new(1, 1, 1))
-		obj.light.Color = Theme.Accent
-		obj.sparks.Rate = 5
-		pcall(obj.sparks.Emit, obj.sparks, 24)
-	else
-		obj.sparks.Rate = 0
-	end
+	local hi = self:_hi()
+	obj.sparks.Color = ColorSequence.new(hi, WHITE)
+	obj.light.Color = hi
+	obj.sparks.Rate = 5
+	pcall(obj.sparks.Emit, obj.sparks, 24)
 end
 
 function LyricsWorld:_show()
@@ -5449,24 +5866,36 @@ function LyricsWorld:_show()
 	end
 end
 
--- Sung words solid white, the word being sung in the accent colour and a bit
--- bigger, the rest faint.
+-- Sets one word's look for its state: 0 still to come, 1 being sung, 2 sung.
+function LyricsWorld:_paintWord(obj, w, a)
+	local look = self.look
+	local state = w.state
+	local color = state == 1 and self:_hi() or (state == 2 and look.sung or look.upcoming)
+	w.op = state == 0 and look.upcomingOp or 1
+	if obj.solid then
+		local mat = (state == 1 and look.glow and self.effects) and Enum.Material.Neon or look.material
+		local t = 1 - a * w.op
+		for _, part in ipairs(w.parts) do
+			part.Color = color
+			part.Material = mat
+			part.Transparency = t
+		end
+	else
+		w.label.TextColor3 = color
+		w.glowing = state == 1 and look.glow and self.effects
+		w.stroke.Color = w.glowing and color or Color3.new(0, 0, 0)
+		w.label.TextTransparency = 1 - a * w.op
+		w.stroke.Transparency = 1 - a * w.op * (w.glowing and 0.35 or 0.55)
+	end
+end
+
 function LyricsWorld:_highlight(obj, p)
+	local a = obj.shownAlpha or 0
 	for _, w in ipairs(obj.words) do
 		local state = p >= w.to and 2 or (p >= w.from and 1 or 0)
 		if state ~= w.state then
 			w.state = state
-			w.op = state == 0 and 0.4 or 1
-			w.label.TextColor3 = state == 1 and Theme.Accent or Color3.new(1, 1, 1)
-			w.glowing = state == 1 and self.effects
-			w.stroke.Color = w.glowing and Theme.Accent or Color3.new(0, 0, 0)
-			w.stroke.Thickness = w.glowing and 7 or 4
-			if Anim.Reduce then
-				w.label.Pop.Scale = state == 1 and 1.15 or 1
-			else
-				Anim.to(w.label.Pop, { Scale = state == 1 and 1.15 or 1 }, 0.25)
-			end
-			obj.applied = nil
+			self:_paintWord(obj, w, a)
 		end
 	end
 end
@@ -5489,6 +5918,18 @@ function LyricsWorld:_clearLines()
 		if obj.kind ~= "title" then
 			self:_drop(obj)
 		end
+	end
+end
+
+-- Rebuilds the lines on screen (after a look change).
+function LyricsWorld:_rebuild()
+	if #self.lines == 0 then
+		return
+	end
+	self:_clearLines()
+	self.index = nil
+	if self.lastTime and self.want then
+		self:Update(self.lastTime, self.lastLength, self.beat)
 	end
 end
 
@@ -5589,7 +6030,24 @@ function LyricsWorld:SetEffects(on)
 			self:_activate(obj, true)
 		end
 		for _, w in ipairs(obj.words) do
-			w.state = -1
+			self:_paintWord(obj, w, obj.shownAlpha or 0)
+		end
+	end
+end
+
+function LyricsWorld:SetLook(o)
+	local before = self.look.style .. tostring(self.look.depth) .. tostring(self.look.material) .. tostring(self.look.shadows)
+	self:_setLook(o or {})
+	local after = self.look.style .. tostring(self.look.depth) .. tostring(self.look.material) .. tostring(self.look.shadows)
+	if before ~= after then
+		self:_rebuild()
+	else
+		for _, obj in ipairs(self.objs) do
+			for _, w in ipairs(obj.words) do
+				if w.state >= 0 then
+					self:_paintWord(obj, w, obj.shownAlpha or 0)
+				end
+			end
 		end
 	end
 end
@@ -5598,7 +6056,7 @@ function LyricsWorld:SetFont(family)
 	self.font = family
 	local face = family and Font.new(family, Enum.FontWeight.Bold) or FONT_BOLD
 	for _, obj in ipairs(self.objs) do
-		if obj.kind ~= "title" then
+		if obj.kind ~= "title" and not obj.solid then
 			for _, w in ipairs(obj.words) do
 				w.label.FontFace = face
 			end
@@ -5607,23 +6065,27 @@ function LyricsWorld:SetFont(family)
 end
 
 function LyricsWorld:SetStyle(size, onTop)
+	local resized = size and size ~= self.size
 	if size then
 		self.size = size
 	end
 	if onTop ~= nil then
 		self.onTop = onTop and true or false
 		for _, obj in ipairs(self.objs) do
-			obj.gui.AlwaysOnTop = self.onTop
+			self:_through(obj)
 		end
 		for _, obj in ipairs(self.pool) do
 			obj.gui.AlwaysOnTop = self.onTop
 		end
 	end
+	if resized then
+		self:_rebuild()
+	end
 end
 
 -- Called about 30 times a second while the song plays.
 function LyricsWorld:Update(time, length, level)
-	self.lastTime = time
+	self.lastTime, self.lastLength = time, length
 	self.beat = tonumber(level) or 0
 	local lines = self.lines
 	if not self.want or #lines == 0 then
@@ -5662,7 +6124,7 @@ function LyricsWorld:Update(time, length, level)
 		local nxt = lines[idx + 1]
 		if nxt and (nxt.Text or "") ~= "" then
 			local obj = self:_make(nxt.Text, idx + 1, "line")
-			obj.alphaTo, obj.sizeTo = 0.45, 0.85
+			obj.alphaTo, obj.sizeTo = 0.45, obj.solid and 1 or 0.85
 			self.preview = obj
 		end
 	end
@@ -5675,8 +6137,8 @@ function LyricsWorld:Update(time, length, level)
 	end
 end
 
--- Every frame while words are out: follow the character, face the camera,
--- and run the fade / rise / grow animations.
+-- Every frame while words are out: follow the character, face the camera and
+-- run the fade / rise animations. Lines that haven't moved aren't touched.
 function LyricsWorld:_step(dt)
 	if #self.objs == 0 then
 		if self.folder.Parent then
@@ -5717,17 +6179,20 @@ function LyricsWorld:_step(dt)
 		local obj = self.objs[i]
 		obj.alpha = obj.alpha + (obj.alphaTo - obj.alpha) * k
 		obj.rise = obj.rise + (obj.riseTo - obj.rise) * k
-		obj.size = obj.size + (obj.sizeTo - obj.size) * k
 		obj.back = obj.back + (obj.backTo - obj.back) * k
-		local glowTo = (obj.active and self.effects) and (2 + 2 * self.beat) * (self.playing and 1 or 0.4) or 0
+		local glowTo = (obj.active and self.effects and not Perf.Low) and (2 + 2 * self.beat) * (self.playing and 1 or 0.4) or 0
 		obj.glow = obj.glow + (glowTo - obj.glow) * k
-		if math.abs(obj.light.Brightness - obj.glow) > 0.03 then
+		if math.abs(obj.light.Brightness - obj.glow) > 0.05 then
 			obj.light.Brightness = obj.glow
 		end
 		if obj.leaving and obj.alpha < 0.02 then
-			obj.part.Parent = nil
 			table.remove(self.objs, i)
-			table.insert(self.pool, obj)
+			if obj.solid then
+				obj.model:Destroy()
+			else
+				obj.part.Parent = nil
+				table.insert(self.pool, obj)
+			end
 		else
 			local r, u, f
 			if obj.spot then
@@ -5736,16 +6201,41 @@ function LyricsWorld:_step(dt)
 				r, u, f = self:_spot(obj.index)
 			end
 			local at = (frame * CFrame.new(r, u + obj.rise, -(f + obj.back))).Position
-			obj.part.CFrame = CFrame.lookAt(at, Vector3.new(camPos.X, at.Y, camPos.Z))
-			local pulse = (obj.active and self.effects and self.playing) and (1 + 0.05 * self.beat) or 1
-			obj.scale.Scale = obj.size * pulse
+			-- Face the camera (upright). Skip tiny moves: a solid line is a
+			-- whole welded model, so each move costs the engine some work.
+			local dx, dz = at.X - camPos.X, at.Z - camPos.Z
+			local last = obj.lastAt
+			if not last or math.abs(last.X - at.X) + math.abs(last.Y - at.Y) + math.abs(last.Z - at.Z) > 0.004
+				or math.abs((obj.lastLook or 0) - (dx * 7 + dz)) > 0.02 then
+				obj.lastAt, obj.lastLook = at, dx * 7 + dz
+				if obj.solid then
+					-- Root looks away from the camera so the letters read left to right.
+					obj.part.CFrame = CFrame.lookAt(at, Vector3.new(at.X + dx, at.Y, at.Z + dz))
+				else
+					obj.part.CFrame = CFrame.lookAt(at, Vector3.new(camPos.X, at.Y, camPos.Z))
+				end
+			end
+			if obj.scale then
+				obj.size = obj.size + (obj.sizeTo - obj.size) * k
+				if math.abs(obj.scale.Scale - obj.size) > 0.002 then
+					obj.scale.Scale = obj.size
+				end
+			end
 			local a = obj.alpha * (obj.kind == "line" and dim or 1)
-			local key = math.floor(a * 50)
+			local key = math.floor(a * 12 + 0.5)
 			if key ~= obj.applied then
 				obj.applied = key
+				obj.shownAlpha = key / 12
 				for _, w in ipairs(obj.words) do
-					w.label.TextTransparency = 1 - a * w.op
-					w.stroke.Transparency = 1 - a * w.op * (w.glowing and 0.35 or 0.55)
+					if obj.solid then
+						local t = 1 - obj.shownAlpha * w.op
+						for _, part in ipairs(w.parts) do
+							part.Transparency = t
+						end
+					else
+						w.label.TextTransparency = 1 - obj.shownAlpha * w.op
+						w.stroke.Transparency = 1 - obj.shownAlpha * w.op * (w.glowing and 0.35 or 0.55)
+					end
 				end
 			end
 		end
@@ -5755,7 +6245,7 @@ end
 function LyricsWorld:Destroy()
 	self.maid:Clean()
 	for _, obj in ipairs(self.objs) do
-		obj.part:Destroy()
+		(obj.model or obj.part):Destroy()
 	end
 	for _, obj in ipairs(self.pool) do
 		obj.part:Destroy()
@@ -5877,6 +6367,24 @@ function LyricsGroup:SetEffects(on)
 	self.opts.Effects = on and true or false
 	if self.world3d then
 		self.world3d:SetEffects(on)
+	end
+end
+
+function LyricsGroup:SetLook(o)
+	for k, v in pairs(o or {}) do
+		self.opts[k] = v
+	end
+	if self.world3d then
+		self.world3d:SetLook(o)
+	end
+	if o and o.ScreenScale then
+		self.screen:SetScale(o.ScreenScale)
+	end
+	if o and o.ScreenPosition then
+		self.screen:SetPosition(o.ScreenPosition)
+	end
+	if o and (o.SungColor or o.UpcomingColor) then
+		self.screen.Color = o.SungColor or self.screen.Color
 	end
 end
 
@@ -6542,16 +7050,36 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 		Position = UDim2.fromOffset(L.pad + 2, L.vizY), Size = UDim2.new(1, -(2 * L.pad + 4), 0, L.vizRows * 5 - 2),
 		BackgroundTransparency = 1, Parent = root,
 	})
-	local vizDots, lit, levels = {}, {}, {}
+	-- Each column is a stack of dim dots with a clipped stack of bright dots
+	-- on top; a level change only resizes the clip (one property per column).
+	local vizDots, vizClips, lit, levels = {}, {}, {}, {}
+	local colH = L.vizRows * 5 - 2
 	for c = 1, L.vizCols do
 		vizDots[c], lit[c], levels[c] = {}, 0, 0
+		local col = create("Frame", {
+			AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new((c - 1) / (L.vizCols - 1), 0, 1, 0),
+			Size = UDim2.fromOffset(3, colH), BackgroundTransparency = 1, Parent = viz,
+		})
+		local clip = create("Frame", {
+			AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.fromOffset(3, 0),
+			BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 2, Parent = col,
+		})
+		vizClips[c] = clip
 		for r = 1, L.vizRows do
-			local d = create("Frame", {
-				AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new((c - 1) / (L.vizCols - 1), 0, 1, -(r - 1) * 5),
-				Size = UDim2.fromOffset(3, 3), BorderSizePixel = 0, BackgroundTransparency = 0.88, Parent = viz,
+			local y = -(r - 1) * 5
+			local dim = create("Frame", {
+				AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, y), Size = UDim2.fromOffset(3, 3),
+				BorderSizePixel = 0, BackgroundTransparency = 0.88, Parent = col,
 			})
-			round(d)
-			vizDots[c][r] = d
+			local bright = create("Frame", {
+				AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, y), Size = UDim2.fromOffset(3, 3),
+				BorderSizePixel = 0, BackgroundTransparency = 0.1, ZIndex = 2, Parent = clip,
+			})
+			if DOT_STYLE == "Dots" then
+				round(dim)
+				round(bright)
+			end
+			vizDots[c][r] = { dim, bright }
 		end
 	end
 
@@ -6597,9 +7125,12 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 		end
 		for c = 1, L.vizCols do
 			for r = 1, L.vizRows do
-				vizDots[c][r].BackgroundColor3 = r == L.vizRows and Theme.Accent or Theme.Text
+				local color = r == L.vizRows and Theme.Accent or Theme.Text
+				vizDots[c][r][1].BackgroundColor3 = color
+				vizDots[c][r][2].BackgroundColor3 = color
 			end
 		end
+		viz.Visible = not Perf.Low and (ui.Expanded ~= false or not L.collapsed)
 	end
 
 	-- Narrow views drop the extra buttons.
@@ -6676,8 +7207,12 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 			return
 		end
 		local p = len > 0 and math.clamp(t / len, 0, 1) or 0
-		fill.Size = UDim2.fromScale(p, 1)
-		knob.Position = UDim2.fromScale(p, 0.5)
+		p = math.floor(p * 1000 + 0.5) / 1000
+		if p ~= ui.lastP then
+			ui.lastP = p
+			fill.Size = UDim2.fromScale(p, 1)
+			knob.Position = UDim2.fromScale(p, 0.5)
+		end
 		local sec = math.floor(t)
 		if sec ~= ui.lastSec then
 			ui.lastSec = sec
@@ -6686,6 +7221,9 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 		end
 	end
 	function ui:Levels(v, step, clock)
+		if Perf.Low then
+			return
+		end
 		for c = 1, L.vizCols do
 			local wob = (math.sin(clock * 3.1 + c * 0.7) + math.sin(clock * 5.3 + c * 1.9)) * 0.25 + 0.5
 			local bell = 1 - math.abs((c - L.vizCols / 2) / (L.vizCols / 2)) * 0.35
@@ -6696,9 +7234,7 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 			local n = math.floor(lv * L.vizRows + 0.35)
 			if n ~= lit[c] then
 				lit[c] = n
-				for r = 1, L.vizRows do
-					vizDots[c][r].BackgroundTransparency = r <= n and 0.1 or 0.88
-				end
+				vizClips[c].Size = UDim2.fromOffset(3, n > 0 and (n * 5 - 2) or 0)
 			end
 		end
 	end
@@ -6707,9 +7243,7 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 			levels[c] = 0
 			if lit[c] ~= 0 then
 				lit[c] = 0
-				for r = 1, L.vizRows do
-					Anim.to(vizDots[c][r], { BackgroundTransparency = 0.88 }, 0.4)
-				end
+				Anim.to(vizClips[c], { Size = UDim2.fromOffset(3, 0) }, 0.4)
 			end
 		end
 	end
@@ -6810,7 +7344,7 @@ local function buildPlayerUI(root, L, s, act, maid, compact)
 		local token = ui._foldToken
 		if ui.Expanded then
 			controls.Visible = true
-			viz.Visible = true
+			viz.Visible = not Perf.Low
 		elseif animated then
 			task.delay(0.4, function()
 				if ui._foldToken == token and not ui.Expanded then
@@ -6862,6 +7396,10 @@ function Tab:CreateMusicPlayer(s)
 		Distance = tonumber(s.LyricsDistance), Height = tonumber(s.LyricsHeight), Lit = s.LyricsLit,
 		Size = tonumber(s.LyricsSize), OnTop = s.LyricsOnTop, Font = s.LyricsFont, Effects = s.LyricsEffects,
 		Follow = s.LyricsFollow, FollowSpeed = tonumber(s.LyricsFollowSpeed), TurnSpeed = tonumber(s.LyricsTurnSpeed),
+		Style3D = s.Lyrics3DStyle, Material = s.LyricsMaterial, Depth = tonumber(s.LyricsDepth), Shadows = s.LyricsShadows,
+		Glow = s.LyricsGlow, SungColor = s.LyricsSungColor, HighlightColor = s.LyricsHighlightColor,
+		UpcomingColor = s.LyricsUpcomingColor, UpcomingOpacity = tonumber(s.LyricsUpcomingOpacity),
+		ScreenScale = tonumber(s.LyricsScale),
 	})
 	maid:Give(function()
 		view:Destroy()
@@ -6972,7 +7510,7 @@ function Tab:CreateMusicPlayer(s)
 	end
 	local function frame(dt)
 		acc = acc + dt
-		if acc < 1 / 30 then
+		if acc < (Perf.Low and 1 / 15 or 1 / 30) then
 			return
 		end
 		local step = acc
@@ -7534,6 +8072,12 @@ function Tab:CreateMusicPlayer(s)
 			s.LyricsOnTop = onTop and true or false
 		end
 		view:SetStyle(tonumber(size), onTop)
+	end
+	-- Look of the lyrics, any of: Style3D ("Blocks" | "Dots" | "Words"),
+	-- Material, Depth, Shadows, Glow, SungColor, HighlightColor, UpcomingColor,
+	-- UpcomingOpacity (0-1), ScreenScale (screen lyrics size), ScreenPosition.
+	function s:SetLyricsLook(o)
+		view:SetLook(o)
 	end
 	-- Lyrics font: a name from Dotframe.Fonts ("Montserrat", "Bangers"...), or nil for the UI font.
 	function s:SetLyricsFont(name)
@@ -8364,7 +8908,7 @@ end
 -- from Window:CreateMobileTab (those are saved with the config).
 --------------------------------------------------------------------------------
 
-local Mobile = { Buttons = {}, Editing = false, Size = 58, Opacity = 0.3, Visible = true }
+local Mobile = { Buttons = {}, Editing = false, Size = 58, Opacity = 0.3, Visible = true, DragToMove = true }
 Dotframe.MobileButtons = Mobile.Buttons
 
 -- Every element a button can run, keyed by Flag (or "Tab/Name").
@@ -8410,6 +8954,8 @@ end
 
 local MobileButton = {}
 MobileButton.__index = MobileButton
+local MOBILE_SHAPES = { Circle = UDim.new(1, 0), Rounded = UDim.new(0.28, 0), Square = UDim.new(0, 6) }
+Mobile.Shapes = { "Circle", "Rounded", "Square" }
 
 -- Dotframe:CreateMobileButton({ Target = element or key, Name, Icon, Callback, HoldToInteract, Position = UDim2, Saved })
 function Dotframe:CreateMobileButton(opts)
@@ -8425,6 +8971,7 @@ function Dotframe:CreateMobileButton(opts)
 		Element = el, Options = opts, Alive = true,
 		Size = tonumber(opts.Size) or Mobile.Size, Opacity = tonumber(opts.Opacity) or Mobile.Opacity,
 		Locked = opts.Locked == true, Hidden = opts.Hidden == true,
+		Shape = opts.Shape or Mobile.Shape or "Circle", Color = opts.Color,
 	}, MobileButton)
 	local text = opts.Name or (el and el.Name) or "BTN"
 	self.Label = text
@@ -8439,7 +8986,7 @@ function Dotframe:CreateMobileButton(opts)
 		Position = pos or UDim2.fromScale(0.85, 0.6), Text = "", AutoButtonColor = false, BorderSizePixel = 0,
 		Visible = Mobile.Visible and not self.Hidden, ZIndex = 20, Parent = win._widgetGui,
 	})
-	round(btn)
+	self._corner = round(btn)
 	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1.5, Parent = btn })
 	local scale = create("UIScale", { Parent = btn })
 	local image
@@ -8472,7 +9019,8 @@ function Dotframe:CreateMobileButton(opts)
 		local on = el and el.Type == "Toggle" and el.CurrentValue
 		local active = on or pressed
 		local editing = Mobile.Editing or self.Editing
-		btn.BackgroundColor3 = active and Theme.Accent or Theme.Island
+		self._corner.CornerRadius = MOBILE_SHAPES[self.Shape] or MOBILE_SHAPES.Circle
+		btn.BackgroundColor3 = active and Theme.Accent or (self.Color or Theme.Island)
 		btn.BackgroundTransparency = active and 0.05 or self.Opacity
 		stroke.Color = editing and (self.Locked and Theme.SubText or Theme.Accent) or Color3.new(1, 1, 1)
 		stroke.Transparency = editing and 0 or 0.8
@@ -8518,22 +9066,74 @@ function Dotframe:CreateMobileButton(opts)
 		end
 	end
 
+	-- Press and let go to use it. Press and move to drag it somewhere else
+	-- (unless it's locked). Hold buttons fire right away and let go when a
+	-- drag starts.
 	local maid = win._maid
+	local DRAG_PX = 10
+	local function savePosition()
+		local view = win._widgetGui.AbsoluteSize
+		if view.X > 0 then
+			local p, s = btn.AbsolutePosition, btn.AbsoluteSize
+			btn.Position = UDim2.fromScale((p.X + s.X / 2) / view.X, (p.Y + s.Y / 2) / view.Y)
+		end
+		if opts.Saved then
+			Mobile.Save()
+		end
+	end
 	maid:Give(btn.InputBegan:Connect(function(input)
 		if not isPress(input) or Mobile.Editing or self.Editing then
 			return
 		end
+		local hold = opts.HoldToInteract or (el and el.Type == "Keybind" and el.HoldToInteract)
+		local startPos = input.Position
+		local startAt = btn.AbsolutePosition + btn.AbsoluteSize / 2
+		local dragging = false
 		pressed = true
 		self._paint()
 		Anim.to(scale, { Scale = 0.88 }, 0.08)
-		run(true)
-		local endConn
+		if hold then
+			run(true)
+		end
+		local moveConn, endConn
+		moveConn = UserInputService.InputChanged:Connect(function(change)
+			if not isMove(change) or self.Locked or not Mobile.DragToMove then
+				return
+			end
+			if change.UserInputType == Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			local delta = change.Position - startPos
+			if not dragging and (math.abs(delta.X) + math.abs(delta.Y)) > DRAG_PX then
+				dragging = true
+				if hold then
+					run(false)
+				end
+				Anim.to(scale, { Scale = 1.08 }, 0.12)
+			end
+			if dragging then
+				local view = win._widgetGui.AbsoluteSize
+				local half = btn.AbsoluteSize / 2
+				local x = math.clamp(startAt.X + delta.X, half.X, math.max(half.X, view.X - half.X))
+				local y = math.clamp(startAt.Y + delta.Y, half.Y, math.max(half.Y, view.Y - half.Y))
+				btn.Position = UDim2.fromOffset(x, y)
+			end
+		end)
 		endConn = UserInputService.InputEnded:Connect(function(ended)
-			if ended.UserInputType == input.UserInputType then
-				endConn:Disconnect()
-				pressed = false
-				self._paint()
-				Anim.spring(scale, { Scale = 1 }, 0.35)
+			if ended.UserInputType ~= input.UserInputType then
+				return
+			end
+			endConn:Disconnect()
+			moveConn:Disconnect()
+			pressed = false
+			self._paint()
+			Anim.spring(scale, { Scale = 1 }, 0.35)
+			if dragging then
+				savePosition()
+			elseif hold then
+				run(false)
+			else
+				run(true)
 				run(false)
 			end
 		end)
@@ -8560,6 +9160,17 @@ function Dotframe:CreateMobileButton(opts)
 	end))
 	table.insert(Mobile.Buttons, self)
 	return self
+end
+
+-- "Circle", "Rounded" or "Square".
+function MobileButton:SetShape(shape)
+	self.Shape = MOBILE_SHAPES[shape] and shape or "Circle"
+	self._paint()
+end
+-- Colour while not pressed (nil = theme).
+function MobileButton:SetColor(color)
+	self.Color = color
+	self._paint()
 end
 
 function MobileButton:SetLabel(text)
@@ -8671,6 +9282,8 @@ function Mobile.Save()
 			table.insert(list, {
 				Target = b.Options.Key, Label = b.Label, X = p.X.Scale, Y = p.Y.Scale,
 				Size = b.Size, Opacity = b.Opacity, Locked = b.Locked or nil, Hidden = b.Hidden or nil,
+				Shape = b.Shape ~= "Circle" and b.Shape or nil,
+				Color = b.Color and { R = b.Color.R, G = b.Color.G, B = b.Color.B } or nil,
 			})
 		end
 	end
@@ -8692,6 +9305,8 @@ function MobileStore:Set(list)
 				Target = target.Element, Key = item.Target, Name = item.Label, Saved = true,
 				Position = UDim2.fromScale(tonumber(item.X) or 0.85, tonumber(item.Y) or 0.6),
 				Size = tonumber(item.Size), Opacity = tonumber(item.Opacity), Locked = item.Locked == true, Hidden = item.Hidden == true,
+				Shape = item.Shape,
+				Color = type(item.Color) == "table" and Color3.new(tonumber(item.Color.R) or 0, tonumber(item.Color.G) or 0, tonumber(item.Color.B) or 0) or nil,
 			})
 		end
 	end
@@ -8818,7 +9433,45 @@ function WindowClass:CreateMusicTab(name, icon, settings)
 		local pick = opts[1]
 		player:SetLyricsFont(pick ~= "Same as UI" and pick or nil)
 	end })
-	local world = tab:CreateExpander({ Name = "3D lyrics", Description = "Big words around your character, no collisions", Icon = "camera" })
+	local screenLook = tab:CreateExpander({ Name = "Screen lyrics", Description = "Size and place", Icon = "monitor" })
+	screenLook:CreateSlider({ Name = "Size", Range = { 50, 200 }, Increment = 10, Suffix = "%", CurrentValue = math.floor((tonumber(settings.LyricsScale) or 1) * 100 + 0.5), Flag = "Dotframe_MusicLyricsScale", Callback = function(v)
+		player:SetLyricsLook({ ScreenScale = v / 100 })
+	end })
+	screenLook:CreateDropdown({ Name = "Position", Options = { "Bottom", "Center", "Top" }, CurrentOption = { settings.LyricsPosition or "Bottom" }, MultipleOptions = false, Flag = "Dotframe_MusicLyricsPosition", Callback = function(opts)
+		player:SetLyricsLook({ ScreenPosition = opts[1] })
+	end })
+	local colours = tab:CreateExpander({ Name = "Lyrics colours", Description = "Sung, highlight and next words", Icon = "sparkles" })
+	colours:CreateColorPicker({ Name = "Sung words", Color = settings.LyricsSungColor or Color3.new(1, 1, 1), Flag = "Dotframe_MusicLyricsSung", Callback = function(c)
+		player:SetLyricsLook({ SungColor = c })
+	end })
+	colours:CreateColorPicker({ Name = "Word being sung", Color = settings.LyricsHighlightColor or Theme.Accent, Flag = "Dotframe_MusicLyricsHighlight", Callback = function(c)
+		player:SetLyricsLook({ HighlightColor = c })
+	end })
+	colours:CreateColorPicker({ Name = "Words still to come", Color = settings.LyricsUpcomingColor or Color3.new(1, 1, 1), Flag = "Dotframe_MusicLyricsUpcoming", Callback = function(c)
+		player:SetLyricsLook({ UpcomingColor = c })
+	end })
+	colours:CreateSlider({ Name = "Show words still to come", Range = { 10, 100 }, Increment = 5, Suffix = "%", CurrentValue = math.floor((tonumber(settings.LyricsUpcomingOpacity) or 0.4) * 100 + 0.5), Flag = "Dotframe_MusicLyricsUpcomingOpacity", Callback = function(v)
+		player:SetLyricsLook({ UpcomingOpacity = v / 100 })
+	end })
+	local world = tab:CreateExpander({ Name = "3D lyrics", Description = "Solid 3D text around your character, no collisions", Icon = "camera" })
+	local STYLES = { ["Solid blocks"] = "Blocks", ["Solid dots"] = "Dots", ["Floating words"] = "Words" }
+	local styleName = settings.Lyrics3DStyle == "Dots" and "Solid dots" or (settings.Lyrics3DStyle == "Words" and "Floating words" or "Solid blocks")
+	world:CreateDropdown({ Name = "Text style", Options = { "Solid blocks", "Solid dots", "Floating words" }, CurrentOption = { styleName }, MultipleOptions = false, Flag = "Dotframe_MusicLyrics3DStyle", Callback = function(opts)
+		player:SetLyricsLook({ Style3D = STYLES[opts[1]] or "Blocks" })
+	end })
+	world:CreateDropdown({ Name = "Material", Options = { "SmoothPlastic", "Neon", "Glass", "Metal", "ForceField", "Foil", "Ice", "Marble" }, CurrentOption = { settings.LyricsMaterial or "SmoothPlastic" }, MultipleOptions = false, Flag = "Dotframe_MusicLyricsMaterial", Callback = function(opts)
+		player:SetLyricsLook({ Material = opts[1] })
+	end })
+	world:CreateSlider({ Name = "Depth", Range = { 0.1, 3 }, Increment = 0.1, Suffix = " studs", CurrentValue = tonumber(settings.LyricsDepth) or 0.6, Flag = "Dotframe_MusicLyricsDepth", Callback = function(v)
+		player:SetLyricsLook({ Depth = v })
+	end })
+	local lookCols = { world:CreateColumns(2) }
+	lookCols[1]:CreateToggle({ Name = "Glowing word", CurrentValue = settings.LyricsGlow ~= false, Flag = "Dotframe_MusicLyricsGlow", Callback = function(on)
+		player:SetLyricsLook({ Glow = on })
+	end })
+	lookCols[2]:CreateToggle({ Name = "Shadows", CurrentValue = settings.LyricsShadows == true, Flag = "Dotframe_MusicLyricsShadows", Callback = function(on)
+		player:SetLyricsLook({ Shadows = on })
+	end })
 	world:CreateDropdown({ Name = "Follow", Options = { "Camera view", "Character facing", "Camera" }, CurrentOption = { settings.LyricsFollow or "Camera view" }, MultipleOptions = false, Flag = "Dotframe_MusicLyricsFollow", Callback = function(opts)
 		player:SetLyricsTracking(opts[1], nil, nil)
 	end })
@@ -9136,7 +9789,7 @@ function WindowClass:CreateMobileTab(name, icon)
 
 	tab:CreateParagraph({
 		Title = "On-screen buttons",
-		Content = "Pick an action and add a button for it. Turn on Edit layout to drag buttons around; tap × to remove one. Buttons are saved with your config.",
+		Content = "Pick an action and add a button for it. Tap a button to use it; press and drag it to move it. Lock a button under Your buttons to stop it moving. Buttons are saved with your config.",
 	})
 	tab:CreateSection("New button")
 	local initial = labels()
@@ -9170,10 +9823,16 @@ function WindowClass:CreateMobileTab(name, icon)
 	end })
 
 	tab:CreateSection("Layout")
-	self._editToggle = tab:CreateToggle({ Name = "Move all buttons", CurrentValue = false, Callback = function(on)
+	tab:CreateToggle({ Name = "Drag buttons to move them", CurrentValue = Mobile.DragToMove, Flag = "Dotframe_MobileDrag", Callback = function(on)
+		Mobile.DragToMove = on and true or false
+	end })
+	self._editToggle = tab:CreateToggle({ Name = "Remove mode (shows × on each button)", CurrentValue = false, Callback = function(on)
 		if on ~= Mobile.Editing then
 			Dotframe:SetMobileEditing(on)
 		end
+	end })
+	tab:CreateDropdown({ Name = "Shape for new buttons", Options = Mobile.Shapes, CurrentOption = { Mobile.Shape or "Circle" }, MultipleOptions = false, Flag = "Dotframe_MobileShape", Callback = function(opts)
+		Mobile.Shape = opts[1]
 	end })
 	tab:CreateSlider({ Name = "Size for new buttons", Range = { 40, 96 }, Increment = 2, Suffix = "px", CurrentValue = Mobile.Size, Flag = "Dotframe_MobileSize", Callback = function(v)
 		Mobile.Size = v
@@ -9231,8 +9890,9 @@ function WindowClass:CreateMobileTab(name, icon)
 					return el
 				end
 				local columns = { group:CreateColumns(2) }
-				add(columns[1]:CreateButton({ Name = "Move it", Callback = function()
-					b:Edit(true)
+				add(columns[1]:CreateButton({ Name = "Reset position", Callback = function()
+					b.Button.Position = UDim2.fromScale(0.85, 0.6)
+					Mobile.Save()
 				end }))
 				add(columns[2]:CreateButton({ Name = "Remove", Callback = function()
 					b:Destroy()
@@ -9255,8 +9915,16 @@ function WindowClass:CreateMobileTab(name, icon)
 						Mobile.Save()
 					end
 				end }))
+				add(group:CreateDropdown({ Name = "Shape", Options = Mobile.Shapes, CurrentOption = { b.Shape }, MultipleOptions = false, Callback = function(opts)
+					b:SetShape(opts[1])
+					Mobile.Save()
+				end }))
+				add(group:CreateColorPicker({ Name = "Colour", Color = b.Color or Theme.Island, Callback = function(c)
+					b:SetColor(c)
+					Mobile.Save()
+				end }))
 				local toggles = { group:CreateColumns(2) }
-				add(toggles[1]:CreateToggle({ Name = "Lock", CurrentValue = b.Locked, Callback = function(on)
+				add(toggles[1]:CreateToggle({ Name = "Lock position", CurrentValue = b.Locked, Callback = function(on)
 					b:SetLocked(on)
 					group:Set(nil, describe())
 					Mobile.Save()
@@ -9409,6 +10077,12 @@ function WindowClass:CreateAppearanceTab(name, icon)
 		end
 	end })
 
+	local DOTS = { ["Round dots"] = "Dots", ["Square pixels"] = "Pixels", ["Plain text"] = "Text" }
+	local dotNow = DOT_STYLE == "Pixels" and "Square pixels" or (DOT_STYLE == "Text" and "Plain text" or "Round dots")
+	tab:CreateDropdown({ Name = "Dot-matrix titles", Options = { "Round dots", "Square pixels", "Plain text" }, CurrentOption = { dotNow }, MultipleOptions = false, Flag = "Dotframe_DotStyle", Callback = function(opts)
+		Dotframe:SetDotStyle(DOTS[opts[1]] or "Dots")
+	end })
+
 	tab:CreateSection("Background")
 	local bg = self._background
 	tab:CreateInput({ Name = "Background image", CurrentValue = type(bg.Source) == "string" and bg.Source or (bg.Source and tostring(bg.Source) or ""),
@@ -9455,6 +10129,12 @@ function WindowClass:CreateAppearanceTab(name, icon)
 		self:SetSidebarHover(on)
 	end })
 
+	tab:CreateSection("Performance")
+	tab:CreateToggle({ Name = "Performance mode", CurrentValue = Perf.Low, Flag = "Dotframe_Performance", Callback = function(on)
+		Dotframe:SetPerformanceMode(on)
+	end })
+	tab:CreateParagraph({ Title = "Losing frames?", Content = "Performance mode turns off the blur, background effects, the music visualizer and 3D lyric effects, uses square pixels and fewer animations. The blur is the heaviest: it renders the scene twice." })
+
 	tab:CreateSection("Layout")
 	tab:CreateSlider({ Name = "UI scale", Range = { 70, 130 }, Increment = 5, Suffix = "%", CurrentValue = 100, Flag = "Dotframe_Scale", Callback = function(v)
 		self:SetScale(v / 100)
@@ -9495,6 +10175,7 @@ function Dotframe:Destroy()
 		Mobile.Buttons[i]:Destroy()
 	end
 	Mobile.Editing = false
+	Perf.Low = false
 	table.clear(Keybinds)
 	table.clear(Painters)
 	table.clear(Dotframe.Flags)
