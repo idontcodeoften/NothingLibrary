@@ -2473,7 +2473,7 @@ end
 
 function Tab:_nextOrder()
 	self._lastBlock = nil
-	self._order = self._order + 1
+	self._order = self._order + 2
 	return self._order
 end
 
@@ -2506,6 +2506,7 @@ function Tab:_register(el, row, searchText)
 	el._tab = self
 	el._search = string.lower(searchText or "")
 	el._section = self._section
+	el._inDrawer = self._inDrawer
 	el._changed = Signal.new()
 	table.insert(self._elements, el)
 	if self._section then
@@ -2554,7 +2555,7 @@ function Tab:_refresh()
 	if self._window._current == self then
 		query = string.lower(self._window._search.Text)
 	end
-	local sectionHits = {}
+	local sectionHits, drawerHits = {}, {}
 	for _, el in ipairs(self._elements) do
 		if el.Type == "Section" then
 			el._row.Visible = true
@@ -2565,6 +2566,13 @@ function Tab:_refresh()
 			if match and el._section then
 				sectionHits[el._section] = true
 			end
+			if match and query ~= "" and not el._hidden then
+				local d = el._inDrawer
+				while d do
+					drawerHits[d] = true
+					d = d.Parent
+				end
+			end
 		end
 	end
 	if query ~= "" then
@@ -2572,6 +2580,17 @@ function Tab:_refresh()
 			if el.Type == "Section" then
 				el._row.Visible = sectionHits[el] == true
 			end
+		end
+	end
+	for _, d in ipairs(self._drawers or {}) do
+		local hits = drawerHits[d] == true
+		if hits then
+			d.Owner.Visible = true
+		end
+		d.Hits = hits
+		local want = (d.Open or hits) and d.Owner.Visible
+		if want ~= d._shown then
+			d.apply(false)
 		end
 	end
 	for _, block in ipairs(self._blocks or {}) do
@@ -2582,6 +2601,253 @@ end
 --------------------------------------------------------------------------------
 -- Elements
 --------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+-- Drawers: settings that fold out under a row ("advanced settings").
+--   local adv = Tab:CreateExpander({ Name = "Advanced settings", Icon = "settings-2" })
+--   adv:CreateSlider({...})
+--   local more = Toggle:CreateSettings()   -- chevron on the toggle's row
+--   more:CreateDropdown({...})
+-- A drawer takes the same Create* calls as a tab.
+--------------------------------------------------------------------------------
+
+local function subTab(root, frame, section, drawer)
+	local sub = setmetatable({ _page = frame, _root = root, _order = 0, _section = section, _inDrawer = drawer, Name = root.Name }, { __index = root })
+	sub._refresh = function()
+		return root:_refresh()
+	end
+	sub._queueRefresh = function()
+		return root:_queueRefresh()
+	end
+	return sub
+end
+Dotframe._subTab = subTab
+
+-- Rows slide in one after another (scale only, so the list layout is untouched).
+local function popIn(items)
+	if Anim.Reduce then
+		return
+	end
+	local n = 0
+	for _, f in ipairs(items) do
+		if typeof(f) == "Instance" and f:IsA("GuiObject") and f.Visible then
+			n = n + 1
+			local sc = f:FindFirstChild("PressScale") or create("UIScale", { Name = "PressScale", Parent = f })
+			sc.Scale = 0.95
+			task.delay(math.min(n, 10) * 0.03, function()
+				Anim.to(sc, { Scale = 1 }, 0.35)
+			end)
+		end
+	end
+end
+
+function Tab:_drawer(ownerRow)
+	local root = self._root or self
+	local frame = create("Frame", {
+		Name = "Drawer", Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, ClipsDescendants = true,
+		Visible = false, LayoutOrder = ownerRow.LayoutOrder + 1, Parent = self._page,
+	})
+	local inner = create("Frame", {
+		Name = "Inner", Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -14, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = frame,
+	})
+	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = inner })
+	local line = create("Frame", { Position = UDim2.fromOffset(5, 4), Size = UDim2.new(0, 2, 1, -8), BorderSizePixel = 0, Parent = frame })
+	round(line)
+	paint(function()
+		line.BackgroundColor3 = Theme.Accent
+		line.BackgroundTransparency = 0.6
+	end)
+
+	local d = { Frame = frame, Inner = inner, Owner = ownerRow, Open = false, Hits = false, Parent = self._inDrawer, _shown = false }
+	root._drawers = root._drawers or {}
+	table.insert(root._drawers, d)
+	local group = subTab(root, inner, self._section, d)
+	d.Group = group
+
+	local token = 0
+	function d.apply(animated)
+		token = token + 1
+		local my = token
+		local show = (d.Open or d.Hits) and ownerRow.Visible
+		d._shown = show
+		if show then
+			frame.Visible = true
+			local h = inner.AbsoluteSize.Y
+			if animated and not Anim.Reduce then
+				Anim.to(frame, { Size = UDim2.new(1, 0, 0, h) }, 0.4)
+				popIn(inner:GetChildren())
+			else
+				frame.Size = UDim2.new(1, 0, 0, h)
+			end
+		elseif animated and frame.Visible and not Anim.Reduce then
+			Anim.to(frame, { Size = UDim2.new(1, 0, 0, 0) }, 0.3)
+			task.delay(0.31, function()
+				if token == my then
+					frame.Visible = false
+				end
+			end)
+		else
+			frame.Size = UDim2.new(1, 0, 0, 0)
+			frame.Visible = false
+		end
+		if d.onState then
+			d.onState(d.Open or d.Hits)
+		end
+	end
+	root._window._maid:Give(inner:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		if d._shown then
+			frame.Size = UDim2.new(1, 0, 0, inner.AbsoluteSize.Y)
+		end
+	end))
+
+	function group:Open()
+		d.Open = true
+		d.apply(true)
+	end
+	function group:Close()
+		d.Open = false
+		d.apply(true)
+	end
+	function group:Toggle()
+		if d.Open then
+			group:Close()
+		else
+			group:Open()
+		end
+	end
+	function group:IsOpen()
+		return d.Open
+	end
+	return group, d
+end
+
+-- Puts a chevron on a row that folds a drawer out under it.
+-- rightInset: room taken by the row's own control on the right.
+local function addSettings(tab, el, row, rightInset, nameLabel, clickArea)
+	function el:CreateSettings(opts)
+		if el._settings then
+			return el._settings
+		end
+		opts = opts or {}
+		local group, d = tab:_drawer(row)
+		local handle = create("TextButton", {
+			Name = "Settings", Size = UDim2.fromOffset(28, 28), AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -rightInset, 0.5, 0), BackgroundTransparency = 1, Text = "",
+			AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 3, Parent = row,
+		})
+		round(handle)
+		local icon = create("ImageLabel", {
+			Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			BackgroundTransparency = 1, Image = resolveIcon(opts.Icon or "chevron-down") or "", ZIndex = 3, Parent = handle,
+		})
+		local spin = opts.Icon == nil or opts.Icon == "chevron-down"
+		if nameLabel then
+			local sz = nameLabel.Size
+			nameLabel.Size = UDim2.new(sz.X.Scale, sz.X.Offset - 32, sz.Y.Scale, sz.Y.Offset)
+		end
+		local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Transparency = 1, Parent = row })
+		local isOpen = false
+		local function look(animated)
+			local t = animated and 0.3 or 0
+			icon.ImageColor3 = isOpen and Theme.Text or Theme.SubText
+			handle.BackgroundColor3 = Theme.Field
+			stroke.Color = Theme.Accent
+			Anim.to(icon, { Rotation = isOpen and (spin and 180 or 90) or 0 }, t)
+			Anim.to(handle, { BackgroundTransparency = isOpen and Theme.FieldTransparency or 1 }, t)
+			Anim.to(stroke, { Transparency = isOpen and 0.65 or 1 }, t)
+		end
+		d.onState = function(open)
+			isOpen = open
+			look(true)
+		end
+		paint(function()
+			look(false)
+		end)
+		local maid = tab._window._maid
+		maid:Give(handle.Activated:Connect(function()
+			group:Toggle()
+		end))
+		if clickArea then
+			maid:Give(clickArea.Activated:Connect(function()
+				press(row)
+				group:Toggle()
+			end))
+		end
+		el._settings = group
+		if opts.Open then
+			d.Open = true
+			d.apply(false)
+		end
+		tab:_queueRefresh()
+		return group
+	end
+	el.AddSettings = el.CreateSettings
+	if type(el.Settings) == "function" then
+		local build = el.Settings
+		local group = el:CreateSettings({ Open = el.SettingsOpen, Icon = el.SettingsIcon })
+		safeCall(build, group)
+	end
+end
+
+function Tab:CreateExpander(s)
+	s = s or {}
+	if type(s) == "string" then
+		s = { Name = s }
+	end
+	s.Type = "Expander"
+	s.Name = s.Name or "Advanced settings"
+	local tall = s.Description ~= nil and s.Description ~= ""
+	local row = self:_row(tall and 58 or 46, "Expander")
+	local hit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
+	local icon = resolveIcon(s.Icon or "settings-2")
+	local x = 16
+	local img
+	if icon then
+		local bubble = create("Frame", { Size = UDim2.fromOffset(28, 28), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0), BorderSizePixel = 0, Parent = row })
+		round(bubble, UDim.new(0, 9))
+		img = create("ImageLabel", { Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BackgroundTransparency = 1, Image = icon, Parent = bubble })
+		paint(function()
+			bubble.BackgroundColor3 = Theme.Field
+			bubble.BackgroundTransparency = Theme.FieldTransparency
+		end)
+		x = 48
+	end
+	local name = label(row, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(x, tall and 10 or 0), Size = UDim2.new(1, -x - 16, 0, tall and 20 or 46) })
+	local desc
+	if tall then
+		desc = label(row, s.Description, 12, FONT_UI, { Position = UDim2.fromOffset(x, 30), Size = UDim2.new(1, -x - 16, 0, 16) })
+	end
+	paint(function()
+		name.TextColor3 = Theme.Text
+		if desc then
+			desc.TextColor3 = Theme.SubText
+		end
+		if img then
+			img.ImageColor3 = Theme.Text
+		end
+	end)
+	self:_hover(row, hit)
+	self:_register(s, row, s.Name .. " " .. (s.Description or ""))
+	addSettings(self, s, row, 10, name, hit)
+	local group = s:CreateSettings({ Open = s.Open })
+	group.Type = "Expander"
+	function group:Set(newName, newDescription)
+		name.Text = newName or name.Text
+		if desc and newDescription then
+			desc.Text = newDescription
+		end
+	end
+	group.SetVisible = function(_, visible)
+		s:SetVisible(visible)
+	end
+	group.Destroy = function()
+		s.Destroy()
+		group._inDrawer.Frame:Destroy()
+	end
+	return group
+end
+Tab.CreateGroup = Tab.CreateExpander
 
 --------------------------------------------------------------------------------
 -- Columns: Tab:CreateColumns(2) or Tab:CreateColumns({ 2, 1 }) returns one
@@ -2622,14 +2888,7 @@ function Tab:CreateColumns(spec)
 		})
 		create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = frame })
 		frames[i] = frame
-		local column = setmetatable({ _page = frame, _root = root, _order = 0, _section = self._section, Name = root.Name }, { __index = root })
-		column._refresh = function()
-			return root:_refresh()
-		end
-		column._queueRefresh = function()
-			return root:_queueRefresh()
-		end
-		columns[i] = column
+		columns[i] = Dotframe._subTab(root, frame, self._section, self._inDrawer)
 	end
 	local stacked
 	local function lay()
@@ -2659,20 +2918,36 @@ function Tab:CreateSection(name)
 	local text = label(row, string.upper(name or ""), 11, FONT_MONO_BOLD, { Position = UDim2.fromOffset(20, 8), Size = UDim2.new(1, -48, 1, -8) })
 	local mark = create("Frame", { Size = UDim2.fromOffset(5, 5), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0, 19), BorderSizePixel = 0, Parent = row })
 	round(mark)
-	local sign = label(row, "-", 14, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 8), Size = UDim2.new(0, 20, 1, -8), TextXAlignment = Enum.TextXAlignment.Right })
+	local sign = create("ImageLabel", {
+		Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -16, 0, 19),
+		BackgroundTransparency = 1, Image = Icons["chevron-down"] or "", Parent = row,
+	})
 	paint(function()
 		text.TextColor3 = Theme.SubText
-		sign.TextColor3 = Theme.SubText
+		sign.ImageColor3 = Theme.SubText
 		mark.BackgroundColor3 = Theme.Accent
 	end)
+	self._window._maid:Give(row.MouseEnter:Connect(function()
+		Anim.to(text, { TextColor3 = Theme.Text }, 0.15)
+	end))
+	self._window._maid:Give(row.MouseLeave:Connect(function()
+		Anim.to(text, { TextColor3 = Theme.SubText }, 0.2)
+	end))
 	local tab = self
 	self._section = section
 	tab:_register(section, row, name)
 	self._window._maid:Give(row.Activated:Connect(function()
 		section._collapsed = not section._collapsed
-		sign.Text = section._collapsed and "+" or "-"
+		Anim.to(sign, { Rotation = section._collapsed and -90 or 0 }, 0.3)
 		Anim.to(mark, { BackgroundTransparency = section._collapsed and 0.6 or 0 }, 0.2)
 		tab:_refresh()
+		if not section._collapsed then
+			local rows = {}
+			for _, item in ipairs(section._items) do
+				table.insert(rows, item._row)
+			end
+			popIn(rows)
+		end
 	end))
 	function section:Set(newName)
 		section.Name = newName
@@ -2713,6 +2988,18 @@ function Tab:CreateLabel(text, icon, color, ignoreTheme)
 		end
 	end)
 	self:_register(lbl, row, text)
+	local labelHit = create("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Visible = false, Parent = row })
+	local tab = self
+	addSettings(self, lbl, row, 10, t, labelHit)
+	local createSettings = lbl.CreateSettings
+	function lbl:CreateSettings(opts)
+		if not labelHit.Visible then
+			labelHit.Visible = true
+			tab:_hover(row, labelHit)
+		end
+		return createSettings(lbl, opts)
+	end
+	lbl.AddSettings = lbl.CreateSettings
 	function lbl:Set(newText, newIcon, newColor)
 		lbl.Text = newText
 		t.Text = newText
@@ -2776,6 +3063,7 @@ function Tab:CreateButton(s)
 	end)
 	self:_hover(row, hit)
 	self:_register(s, row, s.Name)
+	addSettings(self, s, row, 46, name)
 	row.ClipsDescendants = true
 	local lastPress
 	self._window._maid:Give(hit.InputBegan:Connect(function(input)
@@ -2839,6 +3127,7 @@ function Tab:CreateToggle(s)
 	self:_hover(row, hit)
 	self:_register(s, row, s.Name)
 	addPin(s)
+	addSettings(self, s, row, 66, name)
 
 	function s:Set(value)
 		s.CurrentValue = value and true or false
@@ -3033,18 +3322,50 @@ function Tab:CreateDropdown(s)
 		s.CurrentOption = { s.CurrentOption[1] }
 	end
 
-	local HEAD, ITEM, MAXSHOW = 46, 32, 6
+	local HEAD, ITEM, MAXSHOW, SEARCH_AT = 46, 32, 6, 8
 	local row = self:_row(HEAD, "Dropdown")
 	row.ClipsDescendants = true
 	local head = create("TextButton", { Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Parent = row })
 	local name = label(head, s.Name, 14, FONT_UI, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(0.5, -14, 1, 0) })
-	local current = label(head, "", 13, FONT_UI, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -36, 0, 0), Size = UDim2.new(0.5, -36, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
-	local sign = label(head, "+", 15, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 0), Size = UDim2.new(0, 20, 1, 0), TextXAlignment = Enum.TextXAlignment.Center })
+	local current = label(head, "", 13, FONT_UI, {
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -40, 0, 0), Size = UDim2.new(0.5, -40, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+	local countChip = create("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -40, 0.5, 0), Size = UDim2.fromOffset(0, 20),
+		AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 0, BorderSizePixel = 0, Visible = false,
+		FontFace = FONT_MONO_BOLD, TextSize = 11, Text = "", Parent = head,
+	})
+	round(countChip)
+	padding(countChip, 0, 8, 0, 8)
+	local chevron = create("ImageLabel", {
+		Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -24, 0.5, 0),
+		BackgroundTransparency = 1, Image = Icons["chevron-down"] or "", Parent = head,
+	})
+	local stroke = create("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1, Transparency = 1, Parent = row })
+	local divider = create("Frame", { Position = UDim2.fromOffset(16, HEAD - 1), Size = UDim2.new(1, -32, 0, 1), BorderSizePixel = 0, BackgroundTransparency = 1, Parent = row })
+
+	local useSearch = #s.Options >= SEARCH_AT
+	local search = create("TextBox", {
+		Position = UDim2.fromOffset(6, HEAD + 4), Size = UDim2.new(1, -12, 0, 30), BorderSizePixel = 0,
+		Text = "", PlaceholderText = "Search", ClearTextOnFocus = false, FontFace = FONT_UI, TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left, Visible = useSearch, Parent = row,
+	})
+	round(search, UDim.new(0, 10))
+	padding(search, 0, 10, 0, 30)
+	local searchIcon = create("ImageLabel", {
+		Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, -20, 0.5, 0),
+		BackgroundTransparency = 1, Image = Icons["search"] or "", Parent = search,
+	})
+	local function searchH()
+		return useSearch and 36 or 0
+	end
 	local list = create("ScrollingFrame", {
-		Position = UDim2.fromOffset(6, HEAD), Size = UDim2.new(1, -12, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(6, HEAD + 4 + searchH()), Size = UDim2.new(1, -12, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
 		ScrollBarThickness = 2, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = row,
 	})
 	create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+	local empty = label(list, "No matches", 13, FONT_UI, { Size = UDim2.new(1, 0, 0, ITEM), TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 100000, Visible = false })
 	local open = false
 	local optionRows = {}
 
@@ -3057,50 +3378,151 @@ function Tab:CreateDropdown(s)
 			return "None"
 		elseif n == 1 then
 			return tostring(s.CurrentOption[1])
-		elseif n <= 2 then
-			return table.concat(s.CurrentOption, ", ")
 		end
-		return n .. " selected"
+		return table.concat(s.CurrentOption, ", ")
 	end
-	local function paintOptions()
-		for _, o in ipairs(optionRows) do
-			local sel = isSelected(o.option)
-			o.text.TextColor3 = Theme.Text
-			o.dot.BackgroundColor3 = Theme.Accent
-			Anim.to(o.dot, { BackgroundTransparency = sel and 0 or 1 }, 0.2)
-			o.button.BackgroundColor3 = Theme.Field
-			o.button.BackgroundTransparency = sel and Theme.FieldTransparency or 1
+	local lastSummary
+	local function showSummary(animated)
+		local text = summary()
+		local n = #s.CurrentOption
+		local multi = s.MultipleOptions and n > 2
+		countChip.Visible = multi
+		countChip.Text = n .. " SELECTED"
+		current.Visible = not multi
+		if text == lastSummary then
+			return
 		end
-		current.Text = summary()
+		lastSummary = text
+		current.Text = text
+		if animated and not multi and not Anim.Reduce then
+			current.TextTransparency = 1
+			current.Position = UDim2.new(1, -40, 0, 6)
+			Anim.to(current, { TextTransparency = 0, Position = UDim2.new(1, -40, 0, 0) }, 0.3)
+		end
+	end
+	local function paintOption(o, animated)
+		local sel = isSelected(o.option)
+		local t = animated and 0.2 or 0
+		o.text.TextColor3 = sel and Theme.Text or Theme.SubText
+		o.text.FontFace = sel and FONT_BOLD or FONT_UI
+		o.check.ImageColor3 = Theme.Accent
+		o.button.BackgroundColor3 = Theme.Field
+		Anim.to(o.button, { BackgroundTransparency = sel and Theme.FieldTransparency or 1 }, t)
+		Anim.to(o.check, { ImageTransparency = sel and 0 or 1 }, t)
+		if sel and animated then
+			o.checkScale.Scale = 0.4
+			Anim.spring(o.checkScale, { Scale = 1 }, 0.35)
+		end
+	end
+	local function paintOptions(animated)
+		for _, o in ipairs(optionRows) do
+			paintOption(o, animated)
+		end
+		showSummary(animated)
+	end
+	local function visibleCount()
+		local n = 0
+		for _, o in ipairs(optionRows) do
+			if o.button.Visible then
+				n = n + 1
+			end
+		end
+		return n
 	end
 	local function height()
 		if not open then
 			return HEAD
 		end
-		return HEAD + math.min(#optionRows, MAXSHOW) * (ITEM + 2) + 8
+		local n = visibleCount()
+		return HEAD + 4 + searchH() + math.max(1, math.min(n, MAXSHOW)) * (ITEM + 2) + 6
+	end
+	local function stagger()
+		if Anim.Reduce then
+			return
+		end
+		local n = 0
+		for _, o in ipairs(optionRows) do
+			if o.button.Visible then
+				n = n + 1
+				if n > MAXSHOW + 1 then
+					break
+				end
+				o.text.TextTransparency = 1
+				o.text.Position = UDim2.fromOffset(20, 0)
+				task.delay(n * 0.025, function()
+					Anim.to(o.text, { TextTransparency = 0, Position = UDim2.fromOffset(12, 0) }, 0.3)
+				end)
+			end
+		end
 	end
 	local function layout(animated)
 		local h = height()
-		Anim.to(row, { Size = UDim2.new(1, 0, 0, h) }, animated and 0.35 or 0)
-		list.Size = UDim2.new(1, -12, 0, math.max(0, h - HEAD - 6))
-		sign.Text = open and "-" or "+"
+		local t = animated and 0.35 or 0
+		if open then
+			list.Size = UDim2.new(1, -12, 0, math.max(0, h - HEAD - 10 - searchH()))
+		end
+		empty.Visible = open and visibleCount() == 0
+		Anim.to(row, { Size = UDim2.new(1, 0, 0, h) }, t)
+		Anim.to(chevron, { Rotation = open and 180 or 0 }, t)
+		Anim.to(stroke, { Transparency = open and 0.6 or 1 }, t)
+		Anim.to(divider, { BackgroundTransparency = open and Theme.StrokeTransparency or 1 }, t)
+		Anim.to(current, { TextTransparency = open and 0.4 or 0 }, t)
+		if animated and open then
+			stagger()
+		end
+	end
+	local function setOpen(value)
+		if open == value then
+			return
+		end
+		open = value
+		if not open and search.Text ~= "" then
+			search.Text = ""
+		end
+		layout(true)
 	end
 
 	local tab = self
 	local maid = self._window._maid
+	local function filter()
+		local q = string.lower(search.Text)
+		for _, o in ipairs(optionRows) do
+			o.button.Visible = q == "" or string.find(string.lower(tostring(o.option)), q, 1, true) ~= nil
+		end
+		if open then
+			layout(false)
+		end
+	end
+	maid:Give(search:GetPropertyChangedSignal("Text"):Connect(filter))
+
 	local function build()
 		for _, o in ipairs(optionRows) do
 			o.button:Destroy()
 		end
 		optionRows = {}
+		useSearch = #s.Options >= SEARCH_AT
+		search.Visible = useSearch
+		list.Position = UDim2.fromOffset(6, HEAD + 4 + searchH())
 		for i, option in ipairs(s.Options) do
-			local b = create("TextButton", { Size = UDim2.new(1, 0, 0, ITEM), Text = "", AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = i, Parent = list })
+			local b = create("TextButton", { Size = UDim2.new(1, 0, 0, ITEM), Text = "", AutoButtonColor = false, BorderSizePixel = 0, BackgroundTransparency = 1, LayoutOrder = i, Parent = list })
 			round(b, UDim.new(0, 10))
-			local text = label(b, tostring(option), 13, FONT_UI, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -40, 1, 0) })
-			local dot = create("Frame", { Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), BorderSizePixel = 0, Parent = b })
-			round(dot)
-			local o = { option = option, button = b, text = text, dot = dot }
+			local text = label(b, tostring(option), 13, FONT_UI, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -44, 1, 0) })
+			local check = create("ImageLabel", {
+				Size = UDim2.fromOffset(14, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -18, 0.5, 0),
+				BackgroundTransparency = 1, Image = Icons["check"] or "", ImageTransparency = 1, Parent = b,
+			})
+			local checkScale = create("UIScale", { Parent = check })
+			local o = { option = option, button = b, text = text, check = check, checkScale = checkScale }
 			table.insert(optionRows, o)
+			b.MouseEnter:Connect(function()
+				if not isSelected(option) then
+					Anim.to(b, { BackgroundTransparency = math.min(0.98, Theme.FieldTransparency + 0.03) }, 0.12)
+					Anim.to(text, { TextColor3 = Theme.Text }, 0.12)
+				end
+			end)
+			b.MouseLeave:Connect(function()
+				paintOption(o, true)
+			end)
 			b.Activated:Connect(function()
 				if s.MultipleOptions then
 					local idx = table.find(s.CurrentOption, option)
@@ -3111,31 +3533,42 @@ function Tab:CreateDropdown(s)
 					end
 				else
 					s.CurrentOption = { option }
-					open = false
-					layout(true)
+					task.delay(0.12, function()
+						setOpen(false)
+					end)
 				end
-				paintOptions()
+				paintOptions(true)
 				safeCall(s.Callback, s.CurrentOption)
 				s._changed:Fire(s.CurrentOption)
 				queueSave()
 			end)
 		end
-		paintOptions()
+		paintOptions(false)
+		filter()
 		layout(false)
 	end
 
 	paint(function()
 		name.TextColor3 = Theme.Text
 		current.TextColor3 = Theme.SubText
-		sign.TextColor3 = Theme.SubText
+		chevron.ImageColor3 = Theme.SubText
+		stroke.Color = Theme.Accent
+		divider.BackgroundColor3 = Theme.Stroke
+		countChip.BackgroundColor3 = Theme.Accent
+		countChip.TextColor3 = Theme.OnAccent or Color3.new(1, 1, 1)
+		search.BackgroundColor3 = Theme.Field
+		search.BackgroundTransparency = Theme.FieldTransparency
+		search.TextColor3 = Theme.Text
+		search.PlaceholderColor3 = Theme.SubText
+		searchIcon.ImageColor3 = Theme.SubText
+		empty.TextColor3 = Theme.SubText
 		list.ScrollBarImageColor3 = Theme.SubText
-		paintOptions()
+		paintOptions(false)
 	end)
 	self:_hover(row, head)
 	self:_register(s, row, s.Name .. " " .. table.concat(s.Options, " "))
 	maid:Give(head.Activated:Connect(function()
-		open = not open
-		layout(true)
+		setOpen(not open)
 	end))
 	build()
 
@@ -3147,7 +3580,7 @@ function Tab:CreateDropdown(s)
 			options = { options[1] }
 		end
 		s.CurrentOption = options
-		paintOptions()
+		paintOptions(true)
 		safeCall(s.Callback, s.CurrentOption)
 		s._changed:Fire(s.CurrentOption)
 		queueSave()
@@ -3164,6 +3597,12 @@ function Tab:CreateDropdown(s)
 		s._search = string.lower(s.Name .. " " .. table.concat(s.Options, " "))
 		build()
 		tab:_refresh()
+	end
+	function s:Open()
+		setOpen(true)
+	end
+	function s:Close()
+		setOpen(false)
 	end
 	return s
 end
@@ -4032,6 +4471,1179 @@ end
 
 local notifyCount = 0
 -- Measures text with TextService; falls back to an estimate if that fails.
+--------------------------------------------------------------------------------
+-- Music player: Tab:CreateMusicPlayer({...})
+-- Plays Roblox audio ids or audio files from the executor's workspace folder
+-- (through getcustomasset). Shows a dot visualizer and puts the lyrics on the
+-- screen, line by line, with a sweep across the line being sung. Lyrics can be
+-- LRC text, plain text, or fetched from lrclib.net (Lyrics = "auto").
+--------------------------------------------------------------------------------
+
+local SoundService = game:GetService("SoundService")
+
+-- 7x7 dot icons, drawn like the dot-matrix titles (no image assets needed).
+local DOT_ICONS = {
+	play = { "1000000", "1110000", "1111100", "1111111", "1111100", "1110000", "1000000" },
+	pause = { "1100011", "1100011", "1100011", "1100011", "1100011", "1100011", "1100011" },
+	next = { "1000001", "1100001", "1110001", "1111001", "1110001", "1100001", "1000001" },
+	prev = { "1000001", "1000011", "1000111", "1001111", "1000111", "1000011", "1000001" },
+	shuffle = { "0000000", "1100011", "0010100", "0001000", "0010100", "1100011", "0000000" },
+	["repeat"] = { "0000100", "1111110", "1000100", "1000001", "0010001", "0111111", "0010000" },
+	repeatOne = { "0000100", "1111110", "1000100", "1001001", "0010001", "0111111", "0010000" },
+	lyrics = { "0000000", "1111111", "0000000", "1111100", "0000000", "1111000", "0000000" },
+	volume = { "0001000", "0011010", "1111001", "1111001", "1111001", "0011010", "0001000" },
+	mute = { "0001000", "0011000", "1111101", "1111010", "1111101", "0011000", "0001000" },
+	note = { "0011111", "0010001", "0010001", "0010001", "1110111", "1110111", "0000000" },
+}
+
+local DotIcon = {}
+DotIcon.__index = DotIcon
+
+function DotIcon.new(parent, name, dot, gap, props)
+	props = props or {}
+	local self = setmetatable({ Dot = dot or 2, Gap = gap or 1, _pool = {}, Color = props.Color or Color3.new(1, 1, 1) }, DotIcon)
+	local size = 7 * (self.Dot + self.Gap) - self.Gap
+	self.Frame = create("Frame", {
+		Name = "DotIcon", Size = UDim2.fromOffset(size, size), BackgroundTransparency = 1,
+		AnchorPoint = props.AnchorPoint or Vector2.new(0.5, 0.5), Position = props.Position or UDim2.fromScale(0.5, 0.5),
+		ZIndex = props.ZIndex or 1, Parent = parent,
+	})
+	self:Set(name)
+	return self
+end
+
+function DotIcon:Set(name)
+	if name == self.Name then
+		return
+	end
+	self.Name = name
+	local rows = DOT_ICONS[name] or DOT_ICONS.note
+	local step = self.Dot + self.Gap
+	local n = 0
+	for y, r in ipairs(rows) do
+		for x = 1, 7 do
+			if string.sub(r, x, x) == "1" then
+				n = n + 1
+				local d = self._pool[n]
+				if not d then
+					d = create("Frame", {
+						Size = UDim2.fromOffset(self.Dot, self.Dot), BorderSizePixel = 0, BackgroundColor3 = self.Color,
+						ZIndex = self.Frame.ZIndex, Parent = self.Frame,
+					})
+					if self.Dot >= 3 then
+						round(d)
+					end
+					self._pool[n] = d
+				end
+				d.Visible = true
+				d.Position = UDim2.fromOffset((x - 1) * step, (y - 1) * step)
+			end
+		end
+	end
+	for i = n + 1, #self._pool do
+		self._pool[i].Visible = false
+	end
+end
+
+function DotIcon:SetColor(color)
+	if color == self.Color then
+		return
+	end
+	self.Color = color
+	for _, d in ipairs(self._pool) do
+		d.BackgroundColor3 = color
+	end
+end
+
+-- LRC ("[01:02.50] line"), several stamps per line, enhanced word stamps
+-- (ignored) and plain text (one line each, timed evenly once the song length
+-- is known). Returns lines, synced.
+local function parseLyrics(text)
+	local lines, synced = {}, false
+	text = string.gsub(tostring(text or ""), "\r", "")
+	for raw in string.gmatch(text .. "\n", "(.-)\n") do
+		local stamps, rest = {}, raw
+		while true do
+			local m, sec, frac, after = string.match(rest, "^%s*%[(%d+):(%d+)([%.:]?%d*)%](.*)$")
+			if not m then
+				break
+			end
+			local t = tonumber(m) * 60 + tonumber(sec)
+			if frac ~= "" and #frac > 1 then
+				t = t + (tonumber("0." .. string.sub(frac, 2)) or 0)
+			end
+			table.insert(stamps, t)
+			rest = after
+		end
+		rest = trim((string.gsub(rest, "<%d+:%d+[%.:]?%d*>", "")))
+		if #stamps > 0 then
+			synced = true
+			for _, t in ipairs(stamps) do
+				table.insert(lines, { Time = t, Text = rest })
+			end
+		elseif rest ~= "" and not string.find(rest, "^%[%a+:.*%]$") then
+			table.insert(lines, { Text = rest })
+		end
+	end
+	if synced then
+		local timed = {}
+		for _, l in ipairs(lines) do
+			if l.Time then
+				table.insert(timed, l)
+			end
+		end
+		table.sort(timed, function(a, b)
+			return a.Time < b.Time
+		end)
+		return timed, true
+	end
+	return lines, false
+end
+Dotframe.ParseLyrics = function(_, text)
+	return parseLyrics(text)
+end
+
+local function urlEncode(text)
+	return (string.gsub(tostring(text or ""), "[^%w%-_%.~]", function(c)
+		return string.format("%%%02X", string.byte(c))
+	end))
+end
+
+-- Synced lyrics from lrclib.net (free, no key). Needs the executor's HttpGet.
+local function fetchLyrics(track)
+	local name = track.Name or track.Title
+	if not name or name == "" then
+		return nil
+	end
+	local function get(url)
+		local ok, body = pcall(function()
+			return game:HttpGet(url)
+		end)
+		if not ok or type(body) ~= "string" or body == "" then
+			return nil
+		end
+		local okJson, data = pcall(function()
+			return HttpService:JSONDecode(body)
+		end)
+		return okJson and data or nil
+	end
+	local artist = track.Artist or ""
+	local data = get("https://lrclib.net/api/get?track_name=" .. urlEncode(name) .. "&artist_name=" .. urlEncode(artist))
+	if type(data) == "table" and (data.syncedLyrics or data.plainLyrics) then
+		return data.syncedLyrics or data.plainLyrics
+	end
+	local list = get("https://lrclib.net/api/search?q=" .. urlEncode(name .. " " .. artist))
+	if type(list) == "table" then
+		for _, item in ipairs(list) do
+			if type(item) == "table" and item.syncedLyrics then
+				return item.syncedLyrics
+			end
+		end
+		local first = list[1]
+		if type(first) == "table" and first.plainLyrics then
+			return first.plainLyrics
+		end
+	end
+	return nil
+end
+
+local warnedAudio = {}
+local function soundUrl(source)
+	if type(source) == "number" then
+		return "rbxassetid://" .. source
+	end
+	source = trim(source)
+	if tonumber(source) then
+		return "rbxassetid://" .. source
+	end
+	if source == "" or string.find(source, "^rbx") or string.find(source, "^https?://") then
+		return source
+	end
+	if getAsset then
+		local ok, exists = pcall(FS.isfile, source)
+		if ok and exists then
+			local okAsset, url = pcall(getAsset, source)
+			if okAsset and url then
+				return url
+			end
+		end
+	end
+	if not warnedAudio[source] then
+		warnedAudio[source] = true
+		warn("[Dotframe] Audio not found: " .. source)
+	end
+	return source
+end
+
+local function fmtTime(t)
+	t = math.max(0, math.floor(t or 0))
+	return string.format("%d:%02d", math.floor(t / 60), t % 60)
+end
+
+local function textWidth(text, size, maxWidth)
+	local ok, v = pcall(function()
+		return TextService:GetTextSize(text, size, Enum.Font.GothamBold, Vector2.new(maxWidth, 1000))
+	end)
+	if ok and typeof(v) == "Vector2" and v.X > 0 then
+		return v.X, v.Y
+	end
+	local w = #text * size * 0.56
+	local lines = math.max(1, math.ceil(w / maxWidth))
+	return math.min(w, maxWidth), lines * size * 1.2
+end
+
+-- On-screen lyrics: the line being sung in the middle, the last one above and
+-- the next one below. Lines slide up as the song goes on.
+local LyricsView = {}
+LyricsView.__index = LyricsView
+
+local LINE_SIZE = 30
+local SLOT_Y = { [-2] = -26, [-1] = 22, [0] = 74, [1] = 126, [2] = 170 }
+local SLOT_SCALE = { [-2] = 0.6, [-1] = 0.64, [0] = 1, [1] = 0.64, [2] = 0.6 }
+local SLOT_FADE = { [-2] = 1, [-1] = 0.6, [0] = 0, [1] = 0.45, [2] = 1 }
+local SWEEP = NumberSequence.new({
+	NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.47, 0),
+	NumberSequenceKeypoint.new(0.53, 0.55), NumberSequenceKeypoint.new(1, 0.55),
+})
+
+function LyricsView.new(parent, opts)
+	opts = opts or {}
+	local self = setmetatable({ slots = {}, pool = {}, lines = {}, alpha = 0, want = false, playing = false, maid = Maid.new() }, LyricsView)
+	self.Color = opts.Color or Color3.new(1, 1, 1)
+	self.gui = create("ScreenGui", {
+		Name = "DotframeLyrics", ResetOnSpawn = false, DisplayOrder = 65, IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Enabled = false, Parent = parent,
+	})
+	local where = opts.Position or "Bottom"
+	local ay, sy, oy = 1, 1, -28
+	if where == "Center" then
+		ay, sy, oy = 0.5, 0.5, 0
+	elseif where == "Top" then
+		ay, sy, oy = 0, 0, 56
+	end
+	self.holder = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, ay), Position = UDim2.new(0.5, 0, sy, oy), Size = UDim2.new(0.92, 0, 0, 196),
+		BackgroundTransparency = 1, Parent = self.gui,
+	})
+	create("UISizeConstraint", { MaxSize = Vector2.new(860, 196), Parent = self.holder })
+
+	-- Now playing chip.
+	local chip = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 0), Size = UDim2.fromOffset(0, 28),
+		AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1,
+		BorderSizePixel = 0, Parent = self.holder,
+	})
+	round(chip)
+	padding(chip, 0, 12, 0, 10)
+	self.chipStroke = create("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 1, Parent = chip })
+	create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center,
+		Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = chip,
+	})
+	self.chipScale = create("UIScale", { Parent = chip })
+	local bars = create("Frame", { Size = UDim2.fromOffset(14, 12), BackgroundTransparency = 1, LayoutOrder = 1, Parent = chip })
+	self.bars = {}
+	for i = 1, 4 do
+		local b = create("Frame", {
+			AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, (i - 1) * 4, 1, 0), Size = UDim2.fromOffset(2, 3),
+			BackgroundColor3 = i == 4 and Theme.Accent or Color3.new(1, 1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, Parent = bars,
+		})
+		self.bars[i] = b
+	end
+	self.chipText = create("TextLabel", {
+		Size = UDim2.fromOffset(0, 28), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+		FontFace = FONT_MONO_BOLD, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), TextTransparency = 1,
+		Text = "", LayoutOrder = 2, Parent = chip,
+	})
+	self.chip = chip
+
+	self.linesFrame = create("Frame", {
+		Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0, 162), BackgroundTransparency = 1, Parent = self.holder,
+	})
+	return self
+end
+
+function LyricsView:_alphaFor(slot)
+	return 1 - (1 - SLOT_FADE[slot]) * self.alpha
+end
+
+function LyricsView:_place(obj, slot, animated)
+	obj.slot = slot
+	local props = {
+		Position = UDim2.new(0.5, 0, 0, SLOT_Y[slot]),
+		TextTransparency = self:_alphaFor(slot),
+		TextStrokeTransparency = slot == 0 and (1 - 0.3 * self.alpha) or 1,
+	}
+	if animated and not Anim.Reduce then
+		Anim.to(obj.Label, props, 0.55)
+		Anim.to(obj.Scale, { Scale = SLOT_SCALE[slot] }, 0.55)
+	else
+		for k, v in pairs(props) do
+			obj.Label[k] = v
+		end
+		obj.Scale.Scale = SLOT_SCALE[slot]
+	end
+end
+
+function LyricsView:_textOf(i)
+	local lines = self.lines
+	if #lines == 0 then
+		return nil
+	end
+	if i == 0 then
+		return (lines[1].Time or 0) > 3 and "•  •  •" or nil
+	end
+	local l = lines[i]
+	if not l then
+		return nil
+	end
+	return l.Text ~= "" and l.Text or "•  •  •"
+end
+
+function LyricsView:_make(text, slot)
+	if not text then
+		return nil
+	end
+	local obj = table.remove(self.pool)
+	if not obj then
+		local l = create("TextLabel", {
+			AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, FontFace = FONT_BOLD, TextSize = LINE_SIZE,
+			TextColor3 = self.Color, TextStrokeColor3 = Color3.new(0, 0, 0), TextWrapped = true,
+			TextTransparency = 1, TextStrokeTransparency = 1, Parent = self.linesFrame,
+		})
+		obj = {
+			Label = l,
+			Scale = create("UIScale", { Parent = l }),
+			Grad = create("UIGradient", { Transparency = SWEEP, Parent = l }),
+		}
+	end
+	local maxW = self.linesFrame.AbsoluteSize.X
+	if not maxW or maxW <= 0 then
+		maxW = 700
+	end
+	local w, h = textWidth(text, LINE_SIZE, maxW)
+	obj.Label.Text = text
+	obj.Label.TextColor3 = self.Color
+	obj.Label.Size = UDim2.fromOffset(math.ceil(w) + 8, math.max(LINE_SIZE + 10, math.ceil(h) + 6))
+	obj.Label.Visible = true
+	obj.Grad.Offset = Vector2.new(slot < 0 and 0.5 or -0.5, 0)
+	obj.progress = nil
+	self:_place(obj, slot, false)
+	return obj
+end
+
+function LyricsView:_release(obj, animated)
+	if not obj then
+		return
+	end
+	if animated and not Anim.Reduce then
+		self:_place(obj, obj.slot < 0 and -2 or 2, true)
+		task.delay(0.56, function()
+			if obj.slot == -2 or obj.slot == 2 then
+				obj.Label.Visible = false
+				table.insert(self.pool, obj)
+			end
+		end)
+	else
+		obj.slot = 2
+		obj.Label.Visible = false
+		table.insert(self.pool, obj)
+	end
+end
+
+function LyricsView:_clear(animated)
+	for k = -1, 1 do
+		self:_release(self.slots[k], animated)
+		self.slots[k] = nil
+	end
+end
+
+-- Shows line `index` as the one being sung (0 = before the first line).
+function LyricsView:Show(index, animated)
+	local old = self.index
+	self.index = index
+	local s = self.slots
+	if animated and old and index == old + 1 then
+		self:_release(s[-1], true)
+		s[-1], s[0], s[1] = s[0], s[1], nil
+		if s[-1] then
+			s[-1].Grad.Offset = Vector2.new(0.5, 0)
+			self:_place(s[-1], -1, true)
+		end
+		if s[0] then
+			self:_place(s[0], 0, true)
+		else
+			s[0] = self:_make(self:_textOf(index), 0)
+		end
+		local nxt = self:_make(self:_textOf(index + 1), 2)
+		if nxt then
+			self:_place(nxt, 1, true)
+		end
+		s[1] = nxt
+	else
+		self:_clear(false)
+		s[-1] = self:_make(index > 0 and self:_textOf(index - 1) or nil, -1)
+		s[0] = self:_make(self:_textOf(index), 0)
+		s[1] = self:_make(self:_textOf(index + 1), 1)
+	end
+end
+
+function LyricsView:_find(time)
+	local idx = 0
+	for i, l in ipairs(self.lines) do
+		if l.Time and l.Time <= time then
+			idx = i
+		else
+			break
+		end
+	end
+	return idx
+end
+
+function LyricsView:SetLyrics(text)
+	self.status = nil
+	self.lines, self.synced = parseLyrics(text)
+	self.timed = self.synced
+	self.index = nil
+	self:_clear(true)
+	if #self.lines == 0 then
+		return
+	end
+	if self.timed then
+		self:Show(self:_find(self.lastTime or 0), false)
+	end
+end
+
+function LyricsView:SetStatus(text)
+	self.lines = {}
+	self.index = nil
+	self:_clear(true)
+	if text then
+		self.slots[0] = self:_make(text, 0)
+		self.slots[0].Grad.Offset = Vector2.new(0.5, 0)
+	end
+end
+
+function LyricsView:SetTrack(name, artist)
+	local text = string.upper(tostring(name or ""))
+	if artist and artist ~= "" then
+		text = text .. "  ·  " .. string.upper(artist)
+	end
+	self.chipText.Text = text
+	if not Anim.Reduce then
+		self.chipScale.Scale = 0.9
+		Anim.to(self.chipScale, { Scale = 1 }, 0.4)
+	end
+end
+
+function LyricsView:_fade()
+	local target = self.want and (self.playing and 1 or 0.45) or 0
+	if target == self.alpha then
+		return
+	end
+	self.alpha = target
+	if target > 0 then
+		self.gui.Enabled = true
+	end
+	for k = -1, 1 do
+		if self.slots[k] then
+			self:_place(self.slots[k], k, true)
+		end
+	end
+	Anim.to(self.chip, { BackgroundTransparency = 1 - 0.45 * target }, 0.4)
+	Anim.to(self.chipStroke, { Transparency = 1 - 0.15 * target }, 0.4)
+	Anim.to(self.chipText, { TextTransparency = 1 - target }, 0.4)
+	for _, b in ipairs(self.bars) do
+		Anim.to(b, { BackgroundTransparency = 1 - target }, 0.4)
+	end
+	if target == 0 then
+		local token = {}
+		self._hideToken = token
+		task.delay(0.45, function()
+			if self._hideToken == token and self.alpha == 0 then
+				self.gui.Enabled = false
+			end
+		end)
+	end
+end
+
+function LyricsView:SetVisible(on)
+	self.want = on and true or false
+	self:_fade()
+end
+
+function LyricsView:SetPlaying(on)
+	self.playing = on and true or false
+	self:_fade()
+end
+
+-- Called about 30 times a second while the song plays.
+function LyricsView:Update(time, length, level)
+	self.lastTime = time
+	for i, b in ipairs(self.bars) do
+		local h = 3 + math.floor(9 * level * (0.55 + 0.45 * math.abs(math.sin(time * (3 + i) + i))))
+		if b.Size.Y.Offset ~= h then
+			b.Size = UDim2.fromOffset(2, h)
+		end
+	end
+	local lines = self.lines
+	if #lines == 0 or self.alpha == 0 then
+		return
+	end
+	if not self.timed then
+		if not length or length <= 0 then
+			return
+		end
+		-- Plain lyrics: spread them over the song.
+		local n = #lines
+		for i, l in ipairs(lines) do
+			l.Time = 2 + (i - 1) * (length - 6) / n
+		end
+		self.timed = true
+		self:Show(self:_find(time), false)
+	end
+	local idx = self.index or 0
+	local nxt = lines[idx + 1]
+	if nxt and time >= nxt.Time then
+		local found = self:_find(time)
+		self:Show(found, found == idx + 1)
+		idx = found
+	elseif idx > 0 and time < lines[idx].Time - 0.4 then
+		idx = self:_find(time)
+		self:Show(idx, false)
+	elseif self.index == nil then
+		self:Show(idx, false)
+	end
+	local cur = self.slots[0]
+	if cur then
+		local start = idx > 0 and lines[idx].Time or 0
+		local finish = lines[idx + 1] and lines[idx + 1].Time or (start + 4)
+		local p = math.clamp((time - start) / math.max(0.3, (finish - start) * 0.92), 0, 1)
+		if not cur.progress or math.abs(p - cur.progress) > 0.004 then
+			cur.progress = p
+			cur.Grad.Offset = Vector2.new(-0.5 + p, 0)
+		end
+	end
+end
+
+function LyricsView:Destroy()
+	self.gui:Destroy()
+end
+
+function Tab:CreateMusicPlayer(s)
+	s = s or {}
+	s.Type = "MusicPlayer"
+	s.Name = s.Name or "Music"
+	s.Tracks = s.Tracks or {}
+	s.CurrentValue = math.clamp(tonumber(s.Volume) or 0.5, 0, 1)
+	s.Shuffle = s.Shuffle == true
+	s.Loop = (s.Loop == "One" or s.Loop == "Off") and s.Loop or "All"
+	s.ShowLyrics = s.ShowLyrics ~= false
+	s.Index = 0
+	s.Playing = false
+	s.TrackChanged = Signal.new()
+	local tab = self
+	local win = self._window
+	local maid = win._maid
+	local offset = tonumber(s.LyricsOffset) or 0
+
+	local sound = create("Sound", { Name = "DotframeMusic", Volume = s.CurrentValue, Looped = s.Loop == "One", Parent = SoundService })
+	maid:Give(sound)
+	local view = LyricsView.new(win._gui and win._gui.Parent or LocalPlayer:FindFirstChildOfClass("PlayerGui"), {
+		Position = s.LyricsPosition, Color = s.LyricsColor,
+	})
+	maid:Give(view.gui)
+
+	local VIZ_COLS, VIZ_ROWS = 44, 4
+	local row = self:_row(158, "MusicPlayer")
+	row.ClipsDescendants = true
+
+	-- Cover: shrinks a little while paused, like Apple Music.
+	local cover = create("Frame", { Position = UDim2.fromOffset(14, 14), Size = UDim2.fromOffset(100, 100), BorderSizePixel = 0, Parent = row })
+	round(cover, UDim.new(0, 16))
+	local coverScale = create("UIScale", { Scale = 0.92, Parent = cover })
+	local coverImg = create("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, Image = "", Parent = cover })
+	round(coverImg, UDim.new(0, 16))
+	local coverGlyph = DotIcon.new(cover, "note", 4, 2)
+
+	local info = create("Frame", { Position = UDim2.fromOffset(128, 12), Size = UDim2.new(1, -142, 0, 110), BackgroundTransparency = 1, Parent = row })
+	local eyebrow = label(info, "NOT PLAYING", 10, FONT_MONO_BOLD, { Size = UDim2.new(1, -50, 0, 14) })
+	local counter = label(info, "", 10, FONT_MONO_BOLD, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(50, 14), TextXAlignment = Enum.TextXAlignment.Right })
+	local title = label(info, #s.Tracks > 0 and "Press play" or "No songs", 16, FONT_BOLD, { Position = UDim2.fromOffset(0, 14), Size = UDim2.new(1, 0, 0, 22) })
+	local artist = label(info, s.Name, 13, FONT_UI, { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 0, 16) })
+
+	local bar = create("Frame", { Position = UDim2.fromOffset(0, 60), Size = UDim2.new(1, 0, 0, 4), BorderSizePixel = 0, Parent = info })
+	round(bar)
+	local fill = create("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0, Parent = bar })
+	round(fill)
+	local knob = create("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(0, 0), BorderSizePixel = 0, Parent = bar })
+	round(knob)
+	local barHit = create("TextButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Text = "", Parent = bar })
+	local tNow = label(info, "0:00", 10, FONT_MONO, { Position = UDim2.fromOffset(0, 67), Size = UDim2.new(0.5, 0, 0, 12) })
+	local tEnd = label(info, "0:00", 10, FONT_MONO, { Position = UDim2.new(0.5, 0, 0, 67), Size = UDim2.new(0.5, 0, 0, 12), TextXAlignment = Enum.TextXAlignment.Right })
+
+	local controls = create("Frame", { Position = UDim2.fromOffset(-6, 78), Size = UDim2.new(1, 6, 0, 34), BackgroundTransparency = 1, Parent = info })
+	local buttons = {}
+	local function control(icon, x, size, rightAligned, primary)
+		local b = create("TextButton", {
+			AnchorPoint = Vector2.new(rightAligned and 1 or 0, 0.5), Position = UDim2.new(rightAligned and 1 or 0, x, 0.5, 0),
+			Size = UDim2.fromOffset(size, size), BackgroundTransparency = primary and 0 or 1, Text = "",
+			AutoButtonColor = false, BorderSizePixel = 0, Parent = controls,
+		})
+		round(b)
+		local glyph = DotIcon.new(b, icon, 2, primary and 0 or 1)
+		local entry = { Button = b, Icon = glyph, Primary = primary }
+		table.insert(buttons, entry)
+		maid:Give(b.MouseEnter:Connect(function()
+			if not primary then
+				Anim.to(b, { BackgroundTransparency = Theme.FieldTransparency }, 0.12)
+			end
+		end))
+		maid:Give(b.MouseLeave:Connect(function()
+			if not primary then
+				Anim.to(b, { BackgroundTransparency = 1 }, 0.2)
+			end
+		end))
+		return entry
+	end
+	local shuffleB = control("shuffle", 0, 30)
+	local prevB = control("prev", 34, 30)
+	local playB = control("play", 68, 34, false, true)
+	local nextB = control("next", 106, 30)
+	local loopB = control(s.Loop == "One" and "repeatOne" or "repeat", 140, 30)
+	local volBar = create("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -4, 0.5, 0), Size = UDim2.fromOffset(52, 4), BorderSizePixel = 0, Parent = controls })
+	round(volBar)
+	local volFill = create("Frame", { Size = UDim2.fromScale(s.CurrentValue, 1), BorderSizePixel = 0, Parent = volBar })
+	round(volFill)
+	local volHit = create("TextButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Text = "", Parent = volBar })
+	local volB = control(s.CurrentValue > 0 and "volume" or "mute", -60, 30, true)
+	local lyricsB = control("lyrics", -94, 30, true)
+
+	-- Visualizer: a row of dot columns along the bottom.
+	local viz = create("Frame", { Position = UDim2.fromOffset(16, 128), Size = UDim2.new(1, -32, 0, VIZ_ROWS * 5 - 2), BackgroundTransparency = 1, Parent = row })
+	local vizDots, lit, levels = {}, {}, {}
+	for c = 1, VIZ_COLS do
+		vizDots[c] = {}
+		lit[c], levels[c] = 0, 0
+		for r = 1, VIZ_ROWS do
+			local d = create("Frame", {
+				AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new((c - 1) / (VIZ_COLS - 1), 0, 1, -(r - 1) * 5),
+				Size = UDim2.fromOffset(3, 3), BorderSizePixel = 0, BackgroundTransparency = 0.88, Parent = viz,
+			})
+			round(d)
+			vizDots[c][r] = d
+		end
+	end
+
+	local function paintAll()
+		cover.BackgroundColor3 = Theme.Field
+		cover.BackgroundTransparency = Theme.FieldTransparency
+		coverGlyph:SetColor(Theme.SubText)
+		eyebrow.TextColor3 = s.Playing and Theme.Accent or Theme.SubText
+		counter.TextColor3 = Theme.SubText
+		title.TextColor3 = Theme.Text
+		artist.TextColor3 = Theme.SubText
+		bar.BackgroundColor3 = Theme.Track
+		bar.BackgroundTransparency = Theme.TrackTransparency
+		fill.BackgroundColor3 = Theme.Text
+		knob.BackgroundColor3 = Theme.Text
+		tNow.TextColor3 = Theme.SubText
+		tEnd.TextColor3 = Theme.SubText
+		volBar.BackgroundColor3 = Theme.Track
+		volBar.BackgroundTransparency = Theme.TrackTransparency
+		volFill.BackgroundColor3 = Theme.Text
+		for _, e in ipairs(buttons) do
+			if e.Primary then
+				e.Button.BackgroundColor3 = Theme.Active
+				e.Icon:SetColor(Theme.OnActive)
+			else
+				e.Button.BackgroundColor3 = Theme.Field
+				e.Icon:SetColor(Theme.SubText)
+			end
+		end
+		shuffleB.Icon:SetColor(s.Shuffle and Theme.Accent or Theme.SubText)
+		loopB.Icon:SetColor(s.Loop ~= "Off" and Theme.Accent or Theme.SubText)
+		lyricsB.Icon:SetColor(s.ShowLyrics and Theme.Accent or Theme.SubText)
+		for c = 1, VIZ_COLS do
+			for r = 1, VIZ_ROWS do
+				vizDots[c][r].BackgroundColor3 = r == VIZ_ROWS and Theme.Accent or Theme.Text
+			end
+		end
+	end
+	paint(paintAll)
+
+	-- Narrow rows (columns, phones) drop the extra buttons.
+	local function fit()
+		local w = info.AbsoluteSize.X
+		if w <= 0 then
+			return
+		end
+		volBar.Visible = w >= 300
+		volB.Button.Position = UDim2.new(1, w >= 300 and -60 or 0, 0.5, 0)
+		lyricsB.Button.Position = UDim2.new(1, w >= 300 and -94 or -34, 0.5, 0)
+		shuffleB.Button.Visible = w >= 240
+		loopB.Button.Visible = w >= 240
+		local shift = w >= 240 and 0 or -34
+		prevB.Button.Position = UDim2.new(0, 34 + shift, 0.5, 0)
+		playB.Button.Position = UDim2.new(0, 68 + shift, 0.5, 0)
+		nextB.Button.Position = UDim2.new(0, 106 + shift, 0.5, 0)
+	end
+	maid:Give(info:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit))
+	fit()
+
+	local textBase = {}
+	local function swapText(lbl, text)
+		text = tostring(text or "")
+		if lbl.Text == text then
+			return
+		end
+		lbl.Text = text
+		if Anim.Reduce then
+			return
+		end
+		local base = textBase[lbl] or lbl.Position
+		textBase[lbl] = base
+		lbl.Position = UDim2.new(base.X.Scale, base.X.Offset, base.Y.Scale, base.Y.Offset + 8)
+		lbl.TextTransparency = 1
+		Anim.to(lbl, { Position = base, TextTransparency = 0 }, 0.4)
+	end
+
+	-- Playback loop: only runs while a song plays.
+	local conn, acc, peak, clock, lastSec, scrubbing, startedAt = nil, 0, 1, 0, -1, nil, 0
+	local warnedLoad = {}
+	-- If a song's audio won't load, its lyrics run on a timer instead so they
+	-- can still be previewed.
+	local virtual, vT, vLen = false, 0, 0
+	local function showTime(t, len)
+		local p = len > 0 and math.clamp(t / len, 0, 1) or 0
+		fill.Size = UDim2.fromScale(p, 1)
+		knob.Position = UDim2.fromScale(p, 0.5)
+		local sec = math.floor(t)
+		if sec ~= lastSec then
+			lastSec = sec
+			tNow.Text = fmtTime(t)
+			tEnd.Text = len > 0 and ("-" .. fmtTime(len - t)) or "0:00"
+		end
+	end
+	local function frame(dt)
+		acc = acc + dt
+		if acc < 1 / 30 then
+			return
+		end
+		local step = acc
+		acc = 0
+		clock = clock + step
+		local t = sound.TimePosition or 0
+		local len = sound.TimeLength or 0
+		local loud = sound.PlaybackLoudness or 0
+		if virtual and len > 0 then
+			virtual = false -- the audio loaded late: follow it again
+		end
+		if not virtual and len <= 0 and clock - startedAt > 4 then
+			local track = s.Tracks[s.Index] or {}
+			local lines = view.lines
+			local last = #lines > 0 and lines[#lines].Time
+			if last then
+				virtual, vT = true, 0
+				vLen = tonumber(track.Duration) or (last + 8)
+			end
+			if not warnedLoad[s.Index] then
+				warnedLoad[s.Index] = true
+				Dotframe:Notify({
+					Title = "Music",
+					Content = "Couldn't load " .. tostring(track.Name or "this song") .. ". Check the audio id or file path."
+						.. (last and " Showing the lyrics on a timer for now." or ""),
+					Duration = 5,
+				})
+			end
+		end
+		if virtual then
+			vT = vT + step
+			t, len = vT, vLen
+			loud = 260 + 220 * math.sin(clock * 6.3) * math.sin(clock * 2.1)
+			if vT >= vLen then
+				defer(function()
+					s:Next(true)
+				end)
+				virtual = false
+			end
+		end
+		peak = math.max(peak * (1 - step * 0.2), loud, 1)
+		local v = math.clamp(loud / peak, 0, 1)
+		if win.Visible then
+			if not scrubbing then
+				showTime(t, len)
+			end
+			for c = 1, VIZ_COLS do
+				local wob = (math.sin(clock * 3.1 + c * 0.7) + math.sin(clock * 5.3 + c * 1.9)) * 0.25 + 0.5
+				local bell = 1 - math.abs((c - VIZ_COLS / 2) / (VIZ_COLS / 2)) * 0.35
+				local target = v * bell * (0.4 + 0.6 * wob)
+				local lv = levels[c]
+				lv = target > lv and target or math.max(target, lv - step * 2.2)
+				levels[c] = lv
+				local n = math.floor(lv * VIZ_ROWS + 0.35)
+				if n ~= lit[c] then
+					lit[c] = n
+					for r = 1, VIZ_ROWS do
+						vizDots[c][r].BackgroundTransparency = r <= n and 0.1 or 0.88
+					end
+				end
+			end
+		end
+		view:Update(t + offset, len, v)
+	end
+	local function startLoop()
+		if not conn then
+			conn = RunService.Heartbeat:Connect(frame)
+		end
+	end
+	local function stopLoop()
+		if conn then
+			conn:Disconnect()
+			conn = nil
+		end
+	end
+	maid:Give(stopLoop)
+	local function quietViz()
+		for c = 1, VIZ_COLS do
+			levels[c] = 0
+			if lit[c] ~= 0 then
+				lit[c] = 0
+				for r = 1, VIZ_ROWS do
+					Anim.to(vizDots[c][r], { BackgroundTransparency = 0.88 }, 0.4)
+				end
+			end
+		end
+	end
+
+	local function setPlaying(on)
+		s.Playing = on
+		playB.Icon:Set(on and "pause" or "play")
+		Anim.to(coverScale, { Scale = on and 1 or 0.92 }, 0.5)
+		eyebrow.Text = on and "NOW PLAYING" or (s.Index > 0 and "PAUSED" or "NOT PLAYING")
+		eyebrow.TextColor3 = on and Theme.Accent or Theme.SubText
+		view:SetPlaying(on)
+		if on then
+			startedAt = clock
+			startLoop()
+		else
+			stopLoop()
+			quietViz()
+		end
+	end
+
+	local loadToken = 0
+	local function load(i)
+		local n = #s.Tracks
+		if n == 0 then
+			return false
+		end
+		i = ((i - 1) % n) + 1
+		s.Index = i
+		local track = s.Tracks[i]
+		if type(track) ~= "table" then
+			track = { Id = track }
+			s.Tracks[i] = track
+		end
+		loadToken = loadToken + 1
+		local token = loadToken
+		virtual, vT = false, 0
+		sound:Stop()
+		sound.SoundId = soundUrl(track.Id or track.SoundId or track.Sound or "")
+		sound.TimePosition = 0
+		sound.PlaybackSpeed = tonumber(track.Speed) or 1
+		lastSec = -1
+		showTime(0, 0)
+		local trackName = track.Name or track.Title or "Untitled"
+		swapText(title, trackName)
+		swapText(artist, track.Artist or "")
+		counter.Text = string.format("%02d/%02d", i, n)
+		local image = track.Cover and resolveImage(track.Cover) or nil
+		coverImg.Image = image or ""
+		coverGlyph.Frame.Visible = image == nil
+		if not Anim.Reduce then
+			coverScale.Scale = 0.85
+		end
+		view:SetTrack(trackName, track.Artist)
+		local lyr = track.Lyrics
+		if lyr == nil and s.AutoLyrics then
+			lyr = "auto"
+		end
+		if lyr == true or lyr == "auto" then
+			if track._fetched then
+				view:SetLyrics(track._fetched)
+			else
+				view:SetStatus("Loading lyrics")
+				task.spawn(function()
+					local text = fetchLyrics(track)
+					if token ~= loadToken then
+						return
+					end
+					track._fetched = text
+					if text then
+						view:SetLyrics(text)
+					else
+						view:SetStatus(nil)
+					end
+				end)
+			end
+		elseif type(lyr) == "string" and lyr ~= "" then
+			view:SetLyrics(lyr)
+		else
+			view:SetStatus(nil)
+		end
+		view:SetVisible(s.ShowLyrics)
+		safeCall(s.Callback, track, i)
+		s.TrackChanged:Fire(track, i)
+		return true
+	end
+	local function firstIndex()
+		return s.Shuffle and math.random(math.max(1, #s.Tracks)) or 1
+	end
+
+	function s:Play(i)
+		if i ~= nil or s.Index == 0 then
+			if not load(i or firstIndex()) then
+				return
+			end
+			sound:Play()
+		elseif not s.Playing then
+			sound:Resume()
+		end
+		setPlaying(true)
+	end
+	function s:Pause()
+		if s.Playing then
+			sound:Pause()
+			setPlaying(false)
+		end
+	end
+	function s:Toggle()
+		if s.Playing then
+			s:Pause()
+		else
+			s:Play()
+		end
+	end
+	function s:Stop()
+		sound:Stop()
+		setPlaying(false)
+		showTime(0, sound.TimeLength or 0)
+	end
+	function s:Next(auto)
+		local n = #s.Tracks
+		if n == 0 then
+			return
+		end
+		local i
+		if s.Shuffle and n > 1 then
+			repeat
+				i = math.random(n)
+			until i ~= s.Index
+		else
+			i = s.Index + 1
+			if i > n then
+				if auto == true and s.Loop == "Off" then
+					s:Stop()
+					return
+				end
+				i = 1
+			end
+		end
+		s:Play(i)
+	end
+	function s:Previous()
+		if (sound.TimePosition or 0) > 3 or #s.Tracks <= 1 then
+			s:Seek(0)
+		else
+			s:Play(s.Index - 1 < 1 and #s.Tracks or s.Index - 1)
+		end
+	end
+	function s:Seek(seconds)
+		local len = sound.TimeLength or 0
+		seconds = math.max(0, tonumber(seconds) or 0)
+		if len > 0 then
+			seconds = math.min(seconds, len - 0.05)
+		end
+		if virtual then
+			len = vLen
+			seconds = math.min(seconds, vLen)
+			vT = seconds
+		end
+		sound.TimePosition = seconds
+		showTime(seconds, len)
+		view:Update(seconds + offset, len, 0)
+	end
+	function s:SetVolume(v)
+		s.CurrentValue = math.clamp(tonumber(v) or 0, 0, 1)
+		sound.Volume = s.CurrentValue
+		Anim.to(volFill, { Size = UDim2.fromScale(s.CurrentValue, 1) }, 0.15)
+		volB.Icon:Set(s.CurrentValue > 0 and "volume" or "mute")
+		s._changed:Fire(s.CurrentValue)
+		queueSave()
+	end
+	s.Set = s.SetVolume
+	function s:SetShuffle(on)
+		s.Shuffle = on and true or false
+		paintAll()
+	end
+	function s:SetLoop(mode)
+		s.Loop = (mode == "One" or mode == "Off") and mode or "All"
+		sound.Looped = s.Loop == "One"
+		loopB.Icon:Set(s.Loop == "One" and "repeatOne" or "repeat")
+		paintAll()
+	end
+	function s:SetLyricsVisible(on)
+		s.ShowLyrics = on and true or false
+		view:SetVisible(s.ShowLyrics and s.Index > 0)
+		paintAll()
+	end
+	function s:SetLyrics(text, index)
+		local track = s.Tracks[index or s.Index]
+		if track then
+			track.Lyrics = text
+			if (index or s.Index) == s.Index then
+				view:SetLyrics(text)
+			end
+		end
+	end
+	function s:AddTrack(track)
+		table.insert(s.Tracks, track)
+		counter.Text = s.Index > 0 and string.format("%02d/%02d", s.Index, #s.Tracks) or ""
+		if s.Index == 0 then
+			swapText(title, "Press play")
+		end
+		return #s.Tracks
+	end
+	function s:SetTracks(list)
+		s:Stop()
+		s.Tracks = list or {}
+		s.Index = 0
+		counter.Text = ""
+		swapText(title, #s.Tracks > 0 and "Press play" or "No songs")
+		swapText(artist, s.Name)
+		view:SetVisible(false)
+	end
+	function s:GetTrack()
+		return s.Tracks[s.Index], s.Index
+	end
+	function s:GetTime()
+		if virtual then
+			return vT, vLen
+		end
+		return sound.TimePosition or 0, sound.TimeLength or 0
+	end
+	s.Sound = sound
+	s._view = view
+
+	-- Buttons.
+	local function tap(entry, fn)
+		maid:Give(entry.Button.Activated:Connect(function()
+			press(entry.Button)
+			fn()
+		end))
+	end
+	tap(playB, function()
+		s:Toggle()
+	end)
+	tap(nextB, function()
+		s:Next()
+	end)
+	tap(prevB, function()
+		s:Previous()
+	end)
+	tap(shuffleB, function()
+		s:SetShuffle(not s.Shuffle)
+	end)
+	tap(loopB, function()
+		s:SetLoop(s.Loop == "All" and "One" or (s.Loop == "One" and "Off" or "All"))
+	end)
+	tap(lyricsB, function()
+		s:SetLyricsVisible(not s.ShowLyrics)
+	end)
+	local lastVolume = s.CurrentValue > 0 and s.CurrentValue or 0.5
+	tap(volB, function()
+		if s.CurrentValue > 0 then
+			lastVolume = s.CurrentValue
+			s:SetVolume(0)
+		else
+			s:SetVolume(lastVolume)
+		end
+	end)
+
+	-- Dragging the progress and volume bars.
+	local function scrub(hit, target, onMove, onEnd)
+		local dragging = false
+		local function at(x)
+			local a, w = target.AbsolutePosition.X, target.AbsoluteSize.X
+			return w > 0 and math.clamp((x - a) / w, 0, 1) or 0
+		end
+		maid:Give(hit.InputBegan:Connect(function(input)
+			if isPress(input) then
+				dragging = true
+				onMove(at(input.Position.X))
+			end
+		end))
+		maid:Give(UserInputService.InputChanged:Connect(function(input)
+			if dragging and isMove(input) then
+				onMove(at(input.Position.X))
+			end
+		end))
+		maid:Give(UserInputService.InputEnded:Connect(function(input)
+			if dragging and isPress(input) then
+				dragging = false
+				if onEnd then
+					onEnd()
+				end
+			end
+		end))
+	end
+	scrub(barHit, bar, function(p)
+		local len = virtual and vLen or (sound.TimeLength or 0)
+		scrubbing = p * len
+		showTime(scrubbing, len)
+		Anim.to(knob, { Size = UDim2.fromOffset(12, 12) }, 0.15)
+	end, function()
+		if scrubbing then
+			s:Seek(scrubbing)
+		end
+		scrubbing = nil
+		Anim.to(knob, { Size = UDim2.fromOffset(0, 0) }, 0.2)
+	end)
+	maid:Give(barHit.MouseEnter:Connect(function()
+		Anim.to(knob, { Size = UDim2.fromOffset(10, 10) }, 0.15)
+		Anim.to(bar, { Size = UDim2.new(1, 0, 0, 6) }, 0.15)
+	end))
+	maid:Give(barHit.MouseLeave:Connect(function()
+		if not scrubbing then
+			Anim.to(knob, { Size = UDim2.fromOffset(0, 0) }, 0.2)
+		end
+		Anim.to(bar, { Size = UDim2.new(1, 0, 0, 4) }, 0.2)
+	end))
+	scrub(volHit, volBar, function(p)
+		s:SetVolume(p)
+	end)
+	maid:Give(sound.Ended:Connect(function()
+		s:Next(true)
+	end))
+
+	self:_hover(row)
+	self:_register(s, row, s.Name .. " music player lyrics")
+	local baseDestroy = s.Destroy
+	s.Destroy = function()
+		stopLoop()
+		sound:Destroy()
+		view:Destroy()
+		baseDestroy()
+	end
+	if s.Autoplay and #s.Tracks > 0 then
+		task.delay(0.6, function()
+			s:Play()
+		end)
+	end
+	return s
+end
+
 local function measureText(text, font, size, width)
 	local ok, bounds = pcall(function()
 		local params = Instance.new("GetTextBoundsParams")
